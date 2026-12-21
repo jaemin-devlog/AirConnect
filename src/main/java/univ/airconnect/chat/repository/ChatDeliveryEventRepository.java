@@ -22,6 +22,9 @@ public interface ChatDeliveryEventRepository extends JpaRepository<ChatDeliveryE
 
     long countByLaneAndIdBetween(String lane, Long firstId, Long lastId);
 
+    @Query("select e.id from ChatDeliveryEvent e where e.lane in :lanes and e.id < :maxId")
+    List<Long> findIdsInLanesBelow(@Param("lanes") java.util.Collection<String> lanes, @Param("maxId") Long maxId);
+
     @Query("select e.id from ChatDeliveryEvent e where e.nextAttemptAt <= :now " +
             "and not exists (select older.id from ChatDeliveryEvent older where older.lane = e.lane and older.id < e.id) " +
             "order by e.nextAttemptAt, e.id")

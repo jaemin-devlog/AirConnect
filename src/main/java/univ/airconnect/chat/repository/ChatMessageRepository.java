@@ -74,6 +74,20 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
             "GROUP BY m.roomId")
     List<Object[]> countUnreadByUserId(@Param("userId") Long userId);
 
+    /** countUnreadByUserId와 같은 조건을 한 방의 멤버 전원에 대해 한 번에 센다. 결과: [userId, unreadCount] */
+    @Query("SELECT crm.user.id, COUNT(m.id) " +
+            "FROM ChatRoomMember crm, ChatMessage m " +
+            "WHERE crm.chatRoom.id = :roomId " +
+            "AND m.roomId = :roomId " +
+            "AND crm.hiddenAt IS NULL " +
+            "AND m.senderId <> crm.user.id " +
+            "AND m.deleted = false " +
+            "AND m.type IN ('TEXT', 'IMAGE') " +
+            "AND m.createdAt >= crm.joinedAt " +
+            "AND (crm.lastReadMessageId IS NULL OR m.id > crm.lastReadMessageId) " +
+            "GROUP BY crm.user.id")
+    List<Object[]> countUnreadByRoomIdGroupByUser(@Param("roomId") Long roomId);
+
     Optional<ChatMessage> findTopByRoomIdOrderByIdDesc(Long roomId);
 
     Optional<ChatMessage> findTopByRoomIdAndDeletedFalseOrderByIdDesc(Long roomId);

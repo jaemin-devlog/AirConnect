@@ -106,6 +106,52 @@ class ChatDeliveryReliabilityIntegrationTest {
         assertThat(events.count()).isZero();
     }
 
+    @Test void sendDeliversMessageAndRoomListsAsOneBatch() {
+        chat.sendMessage(author, room, request("batched", "id-batch"));
+
+        verify(redis, times(1)).convertAndSend(eq(room.toString()), any());
+        var lists = org.mockito.ArgumentCaptor.forClass(Object.class);
+        verify(broker, atLeastOnce()).convertAndSend(startsWith("/sub/chat/list/"), lists.capture());
+        assertThat(lists.getAllValues()).hasSize(2).allSatisfy(p ->
+                assertThat(p).isInstanceOf(univ.airconnect.chat.dto.response.ChatRoomListUpdateResponse.class));
+        assertThat(lists.getAllValues().stream()
+                .map(univ.airconnect.chat.dto.response.ChatRoomListUpdateResponse.class::cast)
+                .collect(java.util.stream.Collectors.toMap(
+                        univ.airconnect.chat.dto.response.ChatRoomListUpdateResponse::getUserId,
+                        univ.airconnect.chat.dto.response.ChatRoomListUpdateResponse::getUnreadCount)))
+                .containsEntry(author, 0).containsEntry(recipient, 1);
+        assertThat(events.count()).isZero();
+    }
+
+    @Test void batchNeverOvertakesAnOlderEventOfTheSameLane() {
+        var older = events.saveAndFlush(ChatDeliveryEvent.create(ChatDeliveryEvent.Kind.ROOM_LIST, room, null, recipient, "{}"));
+
+        chat.sendMessage(author, room, request("after older", "id-older"));
+
+        // The message and the author's list update go out; the recipient's newer list update waits behind the older one.
+        verify(redis, times(1)).convertAndSend(eq(room.toString()), any());
+        verify(broker, times(1)).convertAndSend(startsWith("/sub/chat/list/"), any(Object.class));
+        assertThat(events.findAll()).hasSize(2).allSatisfy(e -> {
+            assertThat(e.getKind()).isEqualTo(ChatDeliveryEvent.Kind.ROOM_LIST);
+            assertThat(e.getUserId()).isEqualTo(recipient);
+        }).anySatisfy(e -> assertThat(e.getId()).isEqualTo(older.getId()));
+    }
+
+    @Test void roomWideUnreadCountMatchesPerUserCount() {
+        chat.sendMessage(author, room, request("one", "u-1"));
+        chat.sendMessage(author, room, request("two", "u-2"));
+        chat.sendMessage(recipient, room, request("three", "u-3"));
+
+        var grouped = messages.countUnreadByRoomIdGroupByUser(room).stream()
+                .collect(java.util.stream.Collectors.toMap(r -> ((Number) r[0]).longValue(), r -> ((Number) r[1]).intValue()));
+        for (Long user : List.of(author, recipient)) {
+            int perUser = messages.countUnreadByUserId(user).stream().filter(r -> room.equals(r[0]))
+                    .mapToInt(r -> ((Number) r[1]).intValue()).findFirst().orElse(0);
+            assertThat(grouped.getOrDefault(user, 0)).as("user %s", user).isEqualTo(perUser);
+        }
+        assertThat(grouped.getOrDefault(recipient, 0)).isEqualTo(2);
+    }
+
     @Test void businessRollbackRemovesMessageAndEveryDeliveryIntent() {
         assertThatThrownBy(() -> new TransactionTemplate(txManager).executeWithoutResult(status -> {
             chat.sendMessage(author, room, request("rollback", "id-3"));
