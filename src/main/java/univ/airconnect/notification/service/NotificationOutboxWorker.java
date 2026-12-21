@@ -15,7 +15,8 @@ import java.util.List;
  * outbox를 주기적으로 가져와 외부 푸시를 발송하는 워커다.
  *
  * <p>묶음 하나의 발송을 동시에 진행하고 응답을 한꺼번에 기다린다. 밀린 알림이 있으면 묶음 사이에 쉬지 않는다. 묶음 전체가 FCM 장애로 실패하면
- * 발송을 잠시 멈추고(간격을 두 배씩 늘리며 최대 1분), 멈춘 뒤에는 1건만 꺼내 FCM이 돌아왔는지 확인한다.
+ * 발송을 잠시 멈추고(10초부터 두 배씩 늘리며 최대 1분, FCM이 Retry-After를 주면 그 뒤, 한도 초과(429)면 최소 1분),
+ * 멈춘 뒤에는 1건만 꺼내 FCM이 돌아왔는지 확인한다.
  * 확인 발송이 성공하면 원래 묶음 크기로 돌아간다. 상태는 이 인스턴스에만 있으며, Blue-Green 전환 중
  * 두 앱이 함께 떠 있으면 각자 판단한다.</p>
  */
@@ -28,7 +29,8 @@ public class NotificationOutboxWorker {
     private static final int DEFAULT_BATCH_SIZE = 100;
     private static final int PROBE_BATCH_SIZE = 1;
     private static final Duration CLAIM_TIMEOUT = Duration.ofMinutes(5);
-    private static final Duration INITIAL_PAUSE = Duration.ofSeconds(5);
+    /** FCM 문서: 실패한 요청은 최소 10초 뒤에 다시 보낸다. */
+    private static final Duration INITIAL_PAUSE = Duration.ofSeconds(10);
     private static final Duration MAX_PAUSE = Duration.ofMinutes(1);
 
     private final NotificationOutboxService notificationOutboxService;
@@ -76,7 +78,8 @@ public class NotificationOutboxWorker {
         if (outcome.providerOutage()) {
             pause = nextPause;
             pausedUntil = outcome.retryAt();
-            log.warn("Pausing push delivery until {} (pause={}s)", pausedUntil, nextPause.toSeconds());
+            log.warn("Pausing push delivery until {} (pause={}s)", pausedUntil,
+                    Math.max(nextPause.toSeconds(), Duration.between(now, pausedUntil).toSeconds()));
             return false;
         }
         if (probing) {

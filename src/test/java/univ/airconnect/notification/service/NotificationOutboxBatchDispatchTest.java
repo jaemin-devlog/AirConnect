@@ -205,13 +205,42 @@ class NotificationOutboxBatchDispatchTest {
         when(pushNotificationSender.sendAsync(any(), any())).thenReturn(
                 CompletableFuture.completedFuture(PushSendResult.retryableFailure("QUOTA_EXCEEDED", "429")));
 
-        var outcome = service.dispatchAll(ids(outboxes), Duration.ofSeconds(5));
+        LocalDateTime before = LocalDateTime.now();
+
+        var outcome = service.dispatchAll(ids(outboxes), Duration.ofSeconds(10));
 
         assertThat(outcome.providerOutage()).isTrue();
+        // FCM 문서: 한도 초과는 Retry-After가 없으면 최소 1분 뒤에 다시 보낸다.
+        assertThat(outcome.retryAt()).isAfterOrEqualTo(before.plusMinutes(1));
         assertThat(outboxes).allSatisfy(o -> {
             assertThat(o.getStatus()).isEqualTo(NotificationDeliveryStatus.PENDING);
             assertThat(o.getAttemptCount()).isZero();
         });
+    }
+
+    @Test
+    void outageWaitsAtLeastAsLongAsTheRetryAfterHeaderAsks() {
+        List<NotificationOutbox> outboxes = List.of(stubbed(1), stubbed(2));
+        when(pushNotificationSender.sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(
+                PushSendResult.retryableFailure("UNAVAILABLE", "503").withRetryAfter(Duration.ofSeconds(90))));
+        LocalDateTime before = LocalDateTime.now();
+
+        var outcome = service.dispatchAll(ids(outboxes), Duration.ofSeconds(10));
+
+        assertThat(outcome.providerOutage()).isTrue();
+        assertThat(outcome.retryAt()).isAfterOrEqualTo(before.plusSeconds(90)).isBefore(before.plusSeconds(100));
+    }
+
+    @Test
+    void shortRetryAfterNeverShortensTheOutagePause() {
+        List<NotificationOutbox> outboxes = List.of(stubbed(1));
+        when(pushNotificationSender.sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(
+                PushSendResult.retryableFailure("UNAVAILABLE", "503").withRetryAfter(Duration.ofSeconds(2))));
+        LocalDateTime before = LocalDateTime.now();
+
+        var outcome = service.dispatchAll(ids(outboxes), Duration.ofSeconds(10));
+
+        assertThat(outcome.retryAt()).isAfterOrEqualTo(before.plusSeconds(10));
     }
 
     @Test

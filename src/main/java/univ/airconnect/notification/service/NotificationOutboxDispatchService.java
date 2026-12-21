@@ -65,6 +65,9 @@ public class NotificationOutboxDispatchService {
     private static final java.util.Set<String> PROVIDER_OUTAGE_CODES = java.util.Set.of(
             "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "PROVIDER_FAILURE", "INTERRUPTED",
             "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED");
+    /** FCM 문서: 한도 초과(429)는 Retry-After가 없으면 최소 1분 뒤에 다시 보낸다. */
+    private static final java.util.Set<String> QUOTA_CODES = java.util.Set.of("QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED");
+    private static final java.time.Duration QUOTA_MIN_PAUSE = java.time.Duration.ofMinutes(1);
     /** 장애로 되돌리는 것은 생성 후 이 시간까지만. 그 뒤로는 기존처럼 시도 횟수를 센다. */
     private static final java.time.Duration MAX_OUTAGE_HOLD = java.time.Duration.ofHours(24);
     private static final String CHAT_NOTIFICATION_TYPE = "CHAT_MESSAGE_RECEIVED";
@@ -111,6 +114,7 @@ public class NotificationOutboxDispatchService {
      * PROCESSING outbox 묶음을 한 건씩 잠가 검증하고 발송을 시작한 뒤, 응답은 한꺼번에 기다린다.
      *
      * @param outagePause FCM 장애로 판단했을 때 되돌린 알림을 다시 꺼내기까지 둘 간격(응답을 다 받은 시점부터).
+     *                    FCM이 Retry-After를 줬으면 그보다 일찍 꺼내지 않고, 한도 초과(429)면 최소 1분을 둔다.
      *                    null이면 장애 판단을 하지 않는다.
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -141,7 +145,7 @@ public class NotificationOutboxDispatchService {
         }
         boolean providerOutage = outagePause != null && succeeded == 0
                 && outageFailures > 0 && outageFailures * 2 >= results.size();
-        LocalDateTime outageRetryAt = providerOutage ? LocalDateTime.now().plus(outagePause) : null;
+        LocalDateTime outageRetryAt = providerOutage ? LocalDateTime.now().plus(outagePauseFor(outagePause, results)) : null;
 
         for (int i = 0; i < attempts.size(); i++) {
             Attempt attempt = attempts.get(i);
@@ -175,6 +179,20 @@ public class NotificationOutboxDispatchService {
         } catch (Exception failure) {
             return PushNotificationSender.PushSendResult.retryableFailure("PROVIDER_FAILURE", failure.toString());
         }
+    }
+
+    private java.time.Duration outagePauseFor(java.time.Duration pause, java.util.List<PushNotificationSender.PushSendResult> results) {
+        java.time.Duration effective = pause;
+        for (var result : results) {
+            if (!isProviderOutage(result)) continue;
+            if (QUOTA_CODES.contains(result.errorCode()) && effective.compareTo(QUOTA_MIN_PAUSE) < 0) {
+                effective = QUOTA_MIN_PAUSE;
+            }
+            if (result.retryAfter() != null && effective.compareTo(result.retryAfter()) < 0) {
+                effective = result.retryAfter();
+            }
+        }
+        return effective;
     }
 
     private boolean isProviderOutage(PushNotificationSender.PushSendResult result) {

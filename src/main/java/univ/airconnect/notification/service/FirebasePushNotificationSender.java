@@ -36,6 +36,8 @@ import java.util.Set;
 public class FirebasePushNotificationSender implements PushNotificationSender {
 
     private static final String NOTIFICATION_TYPE_KEY = "notificationType";
+    /** Retry-After가 이보다 길면 이 값까지만 기다린다. */
+    private static final java.time.Duration MAX_RETRY_AFTER = java.time.Duration.ofHours(1);
     private static final String CHAT_MESSAGE_RECEIVED_TYPE = "CHAT_MESSAGE_RECEIVED";
     private static final String TEAM_MEMBER_JOINED_TYPE = "TEAM_MEMBER_JOINED";
     private static final String TEAM_MEMBER_LEFT_TYPE = "TEAM_MEMBER_LEFT";
@@ -248,9 +250,35 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
             return PushSendResult.invalidToken(errorCode, errorMessage);
         }
         if (isRetryableFailure(platformErrorCode, messagingErrorCode)) {
-            return PushSendResult.retryableFailure(errorCode, errorMessage);
+            return PushSendResult.retryableFailure(errorCode, errorMessage).withRetryAfter(retryAfter(e));
         }
         return PushSendResult.failed(errorCode, errorMessage);
+    }
+
+    /** FCM 응답의 Retry-After(초 단위)를 읽는다. 없거나 읽을 수 없으면 null. */
+    static java.time.Duration retryAfter(FirebaseMessagingException e) {
+        com.google.firebase.IncomingHttpResponse response = e.getHttpResponse();
+        return response == null ? null : retryAfter(response.getHeaders());
+    }
+
+    static java.time.Duration retryAfter(Map<String, Object> headers) {
+        if (headers == null) return null;
+        Object value = null;
+        for (Map.Entry<String, Object> header : headers.entrySet()) {
+            if ("retry-after".equalsIgnoreCase(header.getKey())) {
+                value = header.getValue();
+                break;
+            }
+        }
+        if (value instanceof java.util.List<?> values) value = values.isEmpty() ? null : values.get(0);
+        if (value == null) return null;
+        try {
+            long seconds = Long.parseLong(value.toString().trim());
+            if (seconds <= 0) return null;
+            return java.time.Duration.ofSeconds(Math.min(seconds, MAX_RETRY_AFTER.toSeconds()));
+        } catch (NumberFormatException httpDate) {
+            return null; // FCM은 초 단위로 준다. 날짜 형식은 무시하고 기본 간격을 쓴다.
+        }
     }
 
     static boolean isInvalidTokenFailure(String messagingErrorCode) {
