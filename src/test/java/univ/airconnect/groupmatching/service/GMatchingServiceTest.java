@@ -236,6 +236,39 @@ class GMatchingServiceTest {
     }
 
     @Test
+    void startMatching_recordsAnalyticsAfterCommit_andItsFailureDoesNotFailTheCommittedStart() {
+        GTemporaryTeamRoom room = room(100L, 1L, GTeamGender.M, GTeamSize.TWO);
+        room.addMember();
+        List<GTemporaryTeamMember> active = List.of(
+                GTemporaryTeamMember.create(100L, 1L, true),
+                GTemporaryTeamMember.create(100L, 2L, false));
+        User leader = user(1L, "방장", 10);
+        User friend = user(2L, "친구", 10);
+
+        when(rooms.findByIdForUpdate(100L)).thenReturn(Optional.of(room));
+        when(members.existsByTeamRoomIdAndUserIdAndLeftAtIsNull(100L, 1L)).thenReturn(true);
+        when(members.findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(100L)).thenReturn(active);
+        when(profiles.findByUserId(1L)).thenReturn(Optional.of(profile(leader, Gender.MALE)));
+        when(profiles.findByUserId(2L)).thenReturn(Optional.of(profile(friend, Gender.MALE)));
+        when(users.findById(1L)).thenReturn(Optional.of(leader));
+        when(users.findById(2L)).thenReturn(Optional.of(friend));
+        when(rooms.findQueueWaitingRoomIds(GTeamSize.TWO)).thenReturn(List.of(100L));
+        when(rooms.findAllQueueWaitingRooms(GTeamSize.TWO)).thenReturn(List.of(room));
+        // 분석 트랜잭션을 열 연결이 없을 때와 같은 실패
+        org.mockito.Mockito.doThrow(new org.springframework.transaction.CannotCreateTransactionException("pool"))
+                .when(analytics).trackServerEvent(any(), any(), any());
+
+        GMatchingService.QueueSnapshot snapshot = service.startMatching(100L, 1L);
+
+        assertThat(snapshot.status()).isEqualTo(GTemporaryTeamRoomStatus.QUEUE_WAITING.name());
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(transactions, analytics);
+        order.verify(transactions).commit(any());
+        order.verify(analytics).trackServerEvent(
+                org.mockito.ArgumentMatchers.eq(univ.airconnect.analytics.domain.AnalyticsEventType.GROUP_QUEUE_STARTED),
+                org.mockito.ArgumentMatchers.eq(1L), any());
+    }
+
+    @Test
     void anyMemberCanStopQueueAndTeamReturnsToOpen() {
         GTemporaryTeamRoom room = queueRoom(100L, 1L, GTeamGender.M, GTeamSize.TWO);
         when(rooms.findByIdForUpdate(100L)).thenReturn(Optional.of(room));

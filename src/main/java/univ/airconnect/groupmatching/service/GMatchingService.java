@@ -201,7 +201,7 @@ public class GMatchingService {
         if (outcome.newlyQueued()) {
             // 분석 이벤트는 REQUIRES_NEW라 DB 연결을 하나 더 빌린다. 큐 락과 팀 행 락을 쥔 채 빌리면
             // 락을 기다리며 연결을 쥔 요청들 때문에 풀이 바닥나 서로 막히므로, 커밋해 연결을 돌려준 뒤에 남긴다.
-            analyticsService.trackServerEvent(
+            trackCommitted(
                     AnalyticsEventType.GROUP_QUEUE_STARTED,
                     requestUserId,
                     Map.of(
@@ -949,6 +949,11 @@ public class GMatchingService {
         }
     }
 
+    /**
+     * 매칭된 두 팀을 확정한다(최종 채팅방 생성, 티켓 차감). 워커가 1초마다 호출한다.
+     * 확정도 팀 행을 잠그므로 대기열 경로와 같은 순서(인원별 큐 락 → 매칭 결과 → 팀 행)로 잠근다.
+     * 큐 락 없이 팀 행부터 잡으면, 그 팀에 들어온 중지나 재시작 요청(큐 락을 쥔 채 팀 행을 기다림)과 엇갈린다.
+     */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public int finalizePendingMatches() {
         LocalDateTime threshold = LocalDateTime.now().minus(MATCH_FINALIZATION_DELAY);
@@ -959,10 +964,31 @@ public class GMatchingService {
 
         for (Long matchResultId : matchedResultIds) {
             try {
+                // 팀 인원은 트랜잭션 밖에서 읽는다(prepareQueueLock과 같은 이유: 스냅샷이 큐 락 뒤에 잡히게).
+                GTeamSize teamSize = findTeamSizeOfMatchResult(matchResultId);
+                if (teamSize == null) {
+                    continue;
+                }
+                ensureQueueLockRow(teamSize);
                 // Catch outside this boundary: a failed result rolls back its room,
                 // memberships, balances and history without affecting other results.
-                if (Boolean.TRUE.equals(finalization.execute(status -> finalizeMatchedResult(matchResultId)))) {
+                CompletedMatch completed = finalization.execute(status -> {
+                    lockQueue(teamSize);
+                    return finalizeMatchedResult(matchResultId);
+                });
+                if (completed != null) {
                     finalizedCount++;
+                    // 확정 트랜잭션이 커밋되어 락과 연결을 모두 돌려준 뒤에 남긴다.
+                    trackCommitted(
+                            AnalyticsEventType.GROUP_MATCH_COMPLETED,
+                            completed.leaderId(),
+                            Map.of(
+                                    "firstTeamRoomId", completed.firstTeamRoomId(),
+                                    "secondTeamRoomId", completed.secondTeamRoomId(),
+                                    "finalGroupRoomId", completed.finalGroupRoomId(),
+                                    "finalChatRoomId", completed.finalChatRoomId()
+                            )
+                    );
                 }
             } catch (RuntimeException e) {
                 log.error("Failed to finalize delayed group match. matchResultId={}", matchResultId, e);
@@ -972,16 +998,31 @@ public class GMatchingService {
         return finalizedCount;
     }
 
-    private boolean finalizeMatchedResult(Long matchResultId) {
+    private record CompletedMatch(
+            Long leaderId,
+            Long firstTeamRoomId,
+            Long secondTeamRoomId,
+            Long finalGroupRoomId,
+            Long finalChatRoomId
+    ) {
+    }
+
+    private GTeamSize findTeamSizeOfMatchResult(Long matchResultId) {
+        return matchResultRepository.findById(matchResultId)
+                .flatMap(result -> temporaryTeamRoomRepository.findTeamSizeById(result.getTeam1RoomId()))
+                .orElse(null);
+    }
+
+    private CompletedMatch finalizeMatchedResult(Long matchResultId) {
         GMatchResult matchResult = matchResultRepository.findByIdForUpdate(matchResultId)
                 .orElse(null);
         if (matchResult == null || matchResult.getStatus() != GMatchResultStatus.MATCHED) {
-            return false;
+            return null;
         }
 
         LocalDateTime threshold = LocalDateTime.now().minus(MATCH_FINALIZATION_DELAY);
         if (matchResult.getMatchedAt() == null || matchResult.getMatchedAt().isAfter(threshold)) {
-            return false;
+            return null;
         }
 
         GTemporaryTeamRoom first = temporaryTeamRoomRepository.findByIdForUpdate(matchResult.getTeam1RoomId())
@@ -996,7 +1037,7 @@ public class GMatchingService {
                     first.getStatus(),
                     second.getStatus()
             );
-            return false;
+            return null;
         }
 
         List<GTemporaryTeamMember> firstMembers = temporaryTeamMemberRepository.findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(first.getId());
@@ -1017,7 +1058,7 @@ public class GMatchingService {
             second.reopenAfterCancelledMatch();
             matchingEventPublisher.publishStatus(first.getId(), first.getDisplayStatus().name());
             matchingEventPublisher.publishStatus(second.getId(), second.getDisplayStatus().name());
-            return false;
+            return null;
         }
         ChatRoom finalChatRoom = chatService.createGroupRoomWithMembers(
                 buildFinalRoomName(first.getTeamSize()),
@@ -1051,17 +1092,25 @@ public class GMatchingService {
         first.closeAfterFinalRoomCreated();
         second.closeAfterFinalRoomCreated();
 
-        analyticsService.trackServerEvent(
-                AnalyticsEventType.GROUP_MATCH_COMPLETED,
+        // 분석 이벤트는 커밋 뒤에 남긴다(finalizePendingMatches). 여기서 남기면 팀 행 락을 쥔 채 연결을 하나 더 빌린다.
+        return new CompletedMatch(
                 first.getLeaderId(),
-                Map.of(
-                        "firstTeamRoomId", first.getId(),
-                        "secondTeamRoomId", second.getId(),
-                        "finalGroupRoomId", finalGroupChatRoom.getId(),
-                        "finalChatRoomId", finalChatRoom.getId()
-                )
+                first.getId(),
+                second.getId(),
+                finalGroupChatRoom.getId(),
+                finalChatRoom.getId()
         );
-        return true;
+    }
+
+    /**
+     * 커밋이 끝난 매칭 작업의 분석 이벤트. 분석 기록에 실패해도(연결을 못 빌리는 등) 이미 커밋된 결과를 500으로 바꾸지 않는다.
+     */
+    private void trackCommitted(AnalyticsEventType eventType, Long userId, Map<String, Object> payload) {
+        try {
+            analyticsService.trackServerEvent(eventType, userId, payload);
+        } catch (RuntimeException e) {
+            log.warn("커밋된 매칭 작업의 분석 이벤트를 남기지 못했습니다. type={}, userId={}", eventType, userId, e);
+        }
     }
 
     private boolean shouldDelayMatchFinalization() {

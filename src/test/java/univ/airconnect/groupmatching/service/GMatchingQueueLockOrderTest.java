@@ -17,6 +17,7 @@ import univ.airconnect.global.error.BusinessException;
 import univ.airconnect.global.error.ErrorCode;
 import univ.airconnect.groupmatching.domain.GTeamGender;
 import univ.airconnect.groupmatching.domain.GTeamSize;
+import univ.airconnect.groupmatching.domain.entity.GMatchResult;
 import univ.airconnect.groupmatching.domain.entity.GMatchingQueueLock;
 import univ.airconnect.groupmatching.domain.entity.GTemporaryTeamRoom;
 import univ.airconnect.groupmatching.repository.GFinalGroupChatRoomRepository;
@@ -175,6 +176,27 @@ class GMatchingQueueLockOrderTest {
         service.processQueueUntilStable(GTeamSize.TWO);
 
         verify(queueLocks, times(1)).saveAndFlush(any(GMatchingQueueLock.class));
+    }
+
+    @Test
+    void finalization_takesQueueLockBeforeMatchResultAndTeamRows() {
+        // 확정 워커도 대기열 경로와 같은 순서로 잠근다. 팀 행부터 잡으면, 그 팀에 들어온 중지 요청
+        // (큐 락을 쥐고 팀 행을 기다림)과 엇갈리고, 그사이 풀이 큐 락 대기 요청으로 차면 30초 타임아웃까지 멈춘다.
+        GMatchResult result = GMatchResult.create(100L, 200L);
+        ReflectionTestUtils.setField(result, "id", 7L);
+        when(matchResults.findPendingFinalizationIds(any())).thenReturn(List.of(7L));
+        when(matchResults.findById(7L)).thenReturn(Optional.of(result));
+        when(rooms.findTeamSizeById(100L)).thenReturn(Optional.of(GTeamSize.TWO));
+        when(matchResults.findByIdForUpdate(7L)).thenReturn(Optional.empty());
+
+        assertThat(service.finalizePendingMatches()).isZero();
+
+        InOrder order = inOrder(rooms, transactions, queueLocks, matchResults);
+        order.verify(rooms).findTeamSizeById(100L);
+        order.verify(transactions).getTransaction(any());
+        order.verify(queueLocks).findForUpdate("TWO");
+        order.verify(matchResults).findByIdForUpdate(7L);
+        verify(analytics, never()).trackServerEvent(any(), any(), any());
     }
 
     @Test
