@@ -39,8 +39,10 @@ import static org.mockito.ArgumentMatchers.*;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 @Import({ChatService.class, ChatDeliveryService.class, ChatDeliveryDispatcher.class, StompSessionRegistry.class,
-        NotificationService.class, NotificationOutboxDispatchService.class, JacksonAutoConfiguration.class})
+        NotificationService.class, NotificationOutboxDispatchService.class, JacksonAutoConfiguration.class,
+        InlineChatDeliveryConfig.class})
 class ChatDeliveryReliabilityIntegrationTest {
+
     @Autowired ChatService chat;
     @Autowired ChatDeliveryDispatcher deliveries;
     @Autowired ChatDeliveryEventRepository events;

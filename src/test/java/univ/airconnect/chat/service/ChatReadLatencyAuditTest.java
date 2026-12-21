@@ -39,7 +39,7 @@ import static org.mockito.ArgumentMatchers.*;
 @ActiveProfiles("test")
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Import({ChatService.class, ChatDeliveryService.class, ChatDeliveryDispatcher.class,
-        StompSessionRegistry.class, JacksonAutoConfiguration.class})
+        StompSessionRegistry.class, JacksonAutoConfiguration.class, InlineChatDeliveryConfig.class})
 class ChatReadLatencyAuditTest {
     @Autowired ChatService chat;
     @Autowired ChatDeliveryDispatcher dispatcher;
