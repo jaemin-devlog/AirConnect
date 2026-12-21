@@ -200,6 +200,33 @@ class NotificationOutboxBatchDispatchTest {
     }
 
     @Test
+    void wholeBatchHittingTheSendQuotaIsDeferredLikeAnOutage() {
+        List<NotificationOutbox> outboxes = List.of(stubbed(1), stubbed(2));
+        when(pushNotificationSender.sendAsync(any(), any())).thenReturn(
+                CompletableFuture.completedFuture(PushSendResult.retryableFailure("QUOTA_EXCEEDED", "429")));
+
+        var outcome = service.dispatchAll(ids(outboxes), Duration.ofSeconds(5));
+
+        assertThat(outcome.providerOutage()).isTrue();
+        assertThat(outboxes).allSatisfy(o -> {
+            assertThat(o.getStatus()).isEqualTo(NotificationDeliveryStatus.PENDING);
+            assertThat(o.getAttemptCount()).isZero();
+        });
+    }
+
+    @Test
+    void apnsAuthFailureIsAConfigurationProblemAndKeepsCountingAttempts() {
+        NotificationOutbox outbox = stubbed(1);
+        when(pushNotificationSender.sendAsync(any(), any())).thenReturn(
+                CompletableFuture.completedFuture(PushSendResult.retryableFailure("THIRD_PARTY_AUTH_ERROR", "apns cert")));
+
+        var outcome = service.dispatchAll(List.of(outbox.getId()), Duration.ofSeconds(5));
+
+        assertThat(outcome.providerOutage()).isFalse();
+        assertThat(outbox.getAttemptCount()).isEqualTo(1);
+    }
+
+    @Test
     void oneItemFailingToBeginDoesNotStopTheRestOfTheBatch() {
         NotificationOutbox ok = stubbed(2);
         when(notificationOutboxRepository.findByIdForUpdate(100L)).thenThrow(new IllegalStateException("db hiccup"));

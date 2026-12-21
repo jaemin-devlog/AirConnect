@@ -56,9 +56,15 @@ public class NotificationOutboxDispatchService {
     static final String CHAT_PUSH_PAYLOAD_INVALID = "CHAT_PUSH_PAYLOAD_INVALID";
 
     private static final int MAX_ATTEMPTS = 3;
-    /** 이 오류들은 특정 알림이 아니라 FCM 자체의 상태를 뜻한다. */
+    /**
+     * 이 오류들은 특정 알림이 아니라 FCM 쪽 상태(장애, 응답 없음, 전송 한도 초과)를 뜻한다.
+     * 한도 초과(QUOTA_EXCEEDED, RESOURCE_EXHAUSTED)는 기기 하나에 몰린 경우에도 오지만, 묶음 전체가
+     * 성공 없이 이 오류로 실패할 때만 멈추므로 기기 하나의 한도 초과로는 발송이 멈추지 않는다.
+     * THIRD_PARTY_AUTH_ERROR(APNs 인증서 문제)는 기다려도 풀리지 않는 설정 문제라서 넣지 않는다.
+     */
     private static final java.util.Set<String> PROVIDER_OUTAGE_CODES = java.util.Set.of(
-            "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "PROVIDER_FAILURE", "INTERRUPTED");
+            "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "PROVIDER_FAILURE", "INTERRUPTED",
+            "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED");
     /** 장애로 되돌리는 것은 생성 후 이 시간까지만. 그 뒤로는 기존처럼 시도 횟수를 센다. */
     private static final java.time.Duration MAX_OUTAGE_HOLD = java.time.Duration.ofHours(24);
     private static final String CHAT_NOTIFICATION_TYPE = "CHAT_MESSAGE_RECEIVED";

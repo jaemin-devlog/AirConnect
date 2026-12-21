@@ -124,8 +124,24 @@ class FirebasePushNotificationSenderTest {
         Object androidNotification = ReflectionTestUtils.getField(androidConfig, "notification");
         assertThat(ReflectionTestUtils.getField(androidNotification, "sound")).isEqualTo("default");
         assertThat(ReflectionTestUtils.getField(androidNotification, "channelId")).isNull();
-        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isNull();
+        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isEqualTo("notification-1041");
         assertThat(ReflectionTestUtils.getField(androidNotification, "priority")).isNull();
+    }
+
+    @Test
+    void send_marksEachNotificationSoADuplicateDeliveryReplacesTheFirstOnTheDevice() throws Exception {
+        when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(com.google.api.core.ApiFutures.immediateFuture("provider-message-id"));
+        FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());
+
+        sender.send(outbox("{\"notificationType\":\"SYSTEM_ANNOUNCEMENT\"}"), PushPlatform.IOS);
+
+        Message message = captureMessage();
+        Object apnsConfig = ReflectionTestUtils.getField(message, "apnsConfig");
+        @SuppressWarnings("unchecked")
+        Map<String, String> headers = (Map<String, String>) ReflectionTestUtils.getField(apnsConfig, "headers");
+        assertThat(headers).containsEntry("apns-collapse-id", "notification-1041").containsEntry("apns-priority", "10");
+        Object androidNotification = ReflectionTestUtils.getField(ReflectionTestUtils.getField(message, "androidConfig"), "notification");
+        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isEqualTo("notification-1041");
     }
 
     @Test

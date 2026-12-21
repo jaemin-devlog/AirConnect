@@ -14,8 +14,10 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -60,15 +62,43 @@ class NotificationOutboxWorkerTest {
         worker.drain();
         assertThat(ReflectionTestUtils.getField(worker, "pause")).isEqualTo(Duration.ofSeconds(10));
 
-        // 확인 발송이 성공하면 원래 묶음 크기로 돌아간다.
+        // 확인 발송이 성공하면 기다리지 않고 바로 원래 묶음 크기로 꺼낸다.
         ReflectionTestUtils.setField(worker, "pausedUntil", LocalDateTime.now().minusSeconds(1));
         when(notificationOutboxService.claimNextBatch(1)).thenReturn(List.of(outbox(6L)));
         when(notificationOutboxDispatchService.dispatchAll(List.of(6L), Duration.ofSeconds(20)))
                 .thenReturn(new NotificationOutboxDispatchService.BatchOutcome(1, 1, false, null));
+        when(notificationOutboxService.claimNextBatch(100)).thenReturn(List.of());
         worker.drain();
 
+        verify(notificationOutboxService, times(2)).claimNextBatch(100);
         assertThat(ReflectionTestUtils.getField(worker, "pausedUntil")).isNull();
         assertThat(ReflectionTestUtils.getField(worker, "pause")).isEqualTo(Duration.ZERO);
+    }
+
+    @Test
+    void fullBatchesAreSentBackToBackUntilTheBacklogRunsOut() {
+        List<NotificationOutbox> full = outboxes(1, 100);
+        List<NotificationOutbox> rest = outboxes(101, 30);
+        when(notificationOutboxService.claimNextBatch(100)).thenReturn(full, full, rest);
+        when(notificationOutboxDispatchService.dispatchAll(anyList(), eq(Duration.ofSeconds(5))))
+                .thenReturn(new NotificationOutboxDispatchService.BatchOutcome(100, 100, false, null));
+
+        worker().drain();
+
+        // 가득 찬 묶음 두 개와 남은 30건을 한 주기 안에 보내고, 묶음이 덜 차면 다음 주기를 기다린다.
+        verify(notificationOutboxService, times(3)).claimNextBatch(100);
+        verify(notificationOutboxDispatchService, times(3)).dispatchAll(anyList(), eq(Duration.ofSeconds(5)));
+    }
+
+    @Test
+    void outageInAFullBatchStopsTheBackToBackLoop() {
+        when(notificationOutboxService.claimNextBatch(100)).thenReturn(outboxes(1, 100));
+        when(notificationOutboxDispatchService.dispatchAll(anyList(), eq(Duration.ofSeconds(5))))
+                .thenReturn(new NotificationOutboxDispatchService.BatchOutcome(100, 0, true, LocalDateTime.now().plusSeconds(5)));
+
+        worker().drain();
+
+        verify(notificationOutboxService, times(1)).claimNextBatch(100);
     }
 
     @Test
@@ -96,6 +126,10 @@ class NotificationOutboxWorkerTest {
 
     private NotificationOutboxWorker worker() {
         return new NotificationOutboxWorker(notificationOutboxService, notificationOutboxDispatchService);
+    }
+
+    private List<NotificationOutbox> outboxes(long firstId, int count) {
+        return java.util.stream.LongStream.range(firstId, firstId + count).mapToObj(this::outbox).toList();
     }
 
     private NotificationOutbox outbox(Long id) {

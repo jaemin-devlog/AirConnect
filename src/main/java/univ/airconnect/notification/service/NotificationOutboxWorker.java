@@ -14,7 +14,7 @@ import java.util.List;
 /**
  * outbox를 주기적으로 가져와 외부 푸시를 발송하는 워커다.
  *
- * <p>묶음 하나의 발송을 동시에 진행하고 응답을 한꺼번에 기다린다. 묶음 전체가 FCM 장애로 실패하면
+ * <p>묶음 하나의 발송을 동시에 진행하고 응답을 한꺼번에 기다린다. 밀린 알림이 있으면 묶음 사이에 쉬지 않는다. 묶음 전체가 FCM 장애로 실패하면
  * 발송을 잠시 멈추고(간격을 두 배씩 늘리며 최대 1분), 멈춘 뒤에는 1건만 꺼내 FCM이 돌아왔는지 확인한다.
  * 확인 발송이 성공하면 원래 묶음 크기로 돌아간다. 상태는 이 인스턴스에만 있으며, Blue-Green 전환 중
  * 두 앱이 함께 떠 있으면 각자 판단한다.</p>
@@ -40,17 +40,33 @@ public class NotificationOutboxWorker {
 
     /**
      * 발송 가능한 outbox를 batch 단위로 처리한다.
+     *
+     * <p>꺼낸 묶음이 가득 찼으면 밀린 알림이 더 있다는 뜻이므로 다음 주기(1초)를 기다리지 않고 바로 다음 묶음을
+     * 꺼낸다. 밀린 알림이 없거나 FCM 장애로 멈췄을 때만 다음 주기를 기다린다. 이 스케줄러는 푸시 발송 전용이라
+     * 계속 돌아도 다른 작업을 막지 않는다.</p>
      */
     @Scheduled(fixedDelayString = "${notification.outbox.worker.delay-ms:1000}", scheduler = "pushDeliveryScheduler")
     public void drain() {
+        while (drainOneBatch() && !Thread.currentThread().isInterrupted()) {
+            // 밀린 알림이 남아 있으면 바로 다음 묶음을 보낸다.
+        }
+    }
+
+    /**
+     * 묶음 하나를 보낸다.
+     *
+     * @return 쉬지 않고 바로 다음 묶음을 꺼내도 되면 true
+     */
+    private boolean drainOneBatch() {
         LocalDateTime now = LocalDateTime.now();
         if (pausedUntil != null && now.isBefore(pausedUntil)) {
-            return;
+            return false;
         }
         boolean probing = pausedUntil != null;
-        List<NotificationOutbox> batch = notificationOutboxService.claimNextBatch(probing ? PROBE_BATCH_SIZE : DEFAULT_BATCH_SIZE);
+        int limit = probing ? PROBE_BATCH_SIZE : DEFAULT_BATCH_SIZE;
+        List<NotificationOutbox> batch = notificationOutboxService.claimNextBatch(limit);
         if (batch.isEmpty()) {
-            return;
+            return false;
         }
 
         Duration nextPause = probing ? min(pause.multipliedBy(2), MAX_PAUSE) : INITIAL_PAUSE;
@@ -61,12 +77,19 @@ public class NotificationOutboxWorker {
             pause = nextPause;
             pausedUntil = outcome.retryAt();
             log.warn("Pausing push delivery until {} (pause={}s)", pausedUntil, nextPause.toSeconds());
-        } else if (probing && outcome.attempted() > 0) {
+            return false;
+        }
+        if (probing) {
+            if (outcome.attempted() == 0) {
+                return false;
+            }
             // 확인 발송에 FCM이 장애 오류가 아닌 응답(성공, 무효 토큰 등)을 줬으면 FCM은 돌아온 것이다.
             log.info("Push delivery resumed after provider outage");
             pause = Duration.ZERO;
             pausedUntil = null;
+            return true;
         }
+        return batch.size() == limit;
     }
 
     /**

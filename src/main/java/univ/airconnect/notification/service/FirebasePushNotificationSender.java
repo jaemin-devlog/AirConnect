@@ -106,12 +106,16 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
     private Message buildMessage(NotificationOutbox outbox, PushPlatform platform) {
         Map<String, String> data = buildDataMap(outbox.getDataJson());
         boolean androidChat = platform == PushPlatform.ANDROID && isChatMessageReceived(data);
+        String displayKey = displayKey(outbox);
 
+        ApnsConfig.Builder apns = ApnsConfig.builder().putHeader("apns-priority", "10");
+        if (displayKey != null) {
+            apns.putHeader("apns-collapse-id", displayKey);
+        }
         Message.Builder builder = Message.builder()
                 .setToken(outbox.getTargetToken())
-                .setAndroidConfig(buildAndroidConfig(data))
-                .setApnsConfig(ApnsConfig.builder()
-                        .putHeader("apns-priority", "10")
+                .setAndroidConfig(buildAndroidConfig(data, displayKey))
+                .setApnsConfig(apns
                         .setAps(Aps.builder()
                                 .setSound("default")
                                 .build())
@@ -130,7 +134,16 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
         return builder.build();
     }
 
-    private AndroidConfig buildAndroidConfig(Map<String, String> data) {
+    /**
+     * 같은 알림이 두 번 전달돼도 기기에는 한 번만 보이게 하는 표시 키다(Android 알림 tag, APNs collapse-id).
+     * 발송은 최소 한 번(at-least-once)이라, FCM이 받았지만 응답이 끊겨 다시 보내는 경우가 남기 때문이다.
+     * 알림마다 다른 값이라 서로 다른 알림이 합쳐지지는 않는다.
+     */
+    private static String displayKey(NotificationOutbox outbox) {
+        return outbox.getNotificationId() == null ? null : "notification-" + outbox.getNotificationId();
+    }
+
+    private AndroidConfig buildAndroidConfig(Map<String, String> data, String displayKey) {
         String notificationType = data.get(NOTIFICATION_TYPE_KEY);
 
         if (isChatMessageReceived(data)) {
@@ -140,6 +153,9 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
         }
 
         AndroidNotification.Builder notificationBuilder = AndroidNotification.builder();
+        if (displayKey != null) {
+            notificationBuilder.setTag(displayKey);
+        }
         AndroidConfig.Builder androidConfigBuilder = AndroidConfig.builder();
         if (isLowValueTeamActivity(notificationType)) {
             notificationBuilder.setPriority(AndroidNotification.Priority.LOW);
