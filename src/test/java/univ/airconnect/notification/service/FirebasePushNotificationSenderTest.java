@@ -35,6 +35,21 @@ class FirebasePushNotificationSenderTest {
     }
 
     @Test
+    void cancellingTheReturnedFutureAlsoCancelsTheSdkCall() {
+        com.google.api.core.SettableApiFuture<String> providerCall = com.google.api.core.SettableApiFuture.create();
+        when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(providerCall);
+        NotificationOutbox outbox = NotificationOutbox.create(1L, 2L, 3L, PushProvider.FCM, "token", "title", "body",
+                "{\"notificationType\":\"SYSTEM_ANNOUNCEMENT\"}", java.time.LocalDateTime.now());
+
+        FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());
+
+        var result = sender.sendAsync(outbox, PushPlatform.ANDROID);
+        result.cancel(true);
+
+        assertThat(providerCall.isCancelled()).isTrue();
+    }
+
+    @Test
     void send_usesHighPriorityDataOnlyMessageForAndroidChat() throws Exception {
         when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(com.google.api.core.ApiFutures.immediateFuture("provider-message-id"));
         FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());

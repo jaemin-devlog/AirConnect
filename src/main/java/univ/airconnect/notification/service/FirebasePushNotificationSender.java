@@ -79,7 +79,13 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
 
         var result = new java.util.concurrent.CompletableFuture<PushSendResult>();
         try {
-            com.google.api.core.ApiFutures.addCallback(firebaseMessaging.sendAsync(buildMessage(outbox, platform)),
+            var providerCall = firebaseMessaging.sendAsync(buildMessage(outbox, platform));
+            // 워커가 기다리기를 포기하면(cancel) SDK 쪽 요청도 멈춘다. 그대로 두면 SDK가 뒤늦게 재시도해
+            // 워커의 재발송과 겹쳐 같은 알림이 두 번 갈 수 있다.
+            result.whenComplete((ignored, failure) -> {
+                if (result.isCancelled()) providerCall.cancel(true);
+            });
+            com.google.api.core.ApiFutures.addCallback(providerCall,
                     new com.google.api.core.ApiFutureCallback<String>() {
                         public void onSuccess(String id) { result.complete(PushSendResult.success(id)); }
                         public void onFailure(Throwable failure) {

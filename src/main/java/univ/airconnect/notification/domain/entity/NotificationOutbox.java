@@ -234,6 +234,22 @@ public class NotificationOutbox {
     }
 
     /**
+     * FCM 쪽 장애로 보낸 시도를 되돌린다. 이 알림의 문제가 아니므로 시도 횟수는 올리지 않는다.
+     */
+    public void deferForProviderOutage(String errorCode, String errorMessage, LocalDateTime nextAttemptAt) {
+        if (nextAttemptAt == null) {
+            throw new IllegalArgumentException("재시도 시각은 필수입니다.");
+        }
+        this.status = NotificationDeliveryStatus.PENDING;
+        this.nextAttemptAt = nextAttemptAt;
+        this.lastErrorCode = truncate(errorCode, 100);
+        this.lastErrorMessage = truncate(errorMessage, 1000);
+        this.claimedAt = null;
+        this.dispatchToken = null;
+        touch();
+    }
+
+    /**
      * 더 이상 재시도하지 않는 최종 실패 상태로 기록한다.
      */
     public void markFailed(String errorCode, String errorMessage) {
