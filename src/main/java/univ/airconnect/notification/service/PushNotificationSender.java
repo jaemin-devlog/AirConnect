@@ -28,22 +28,28 @@ public interface PushNotificationSender {
             boolean invalidToken,
             String providerMessageId,
             String errorCode,
-            String errorMessage
+            String errorMessage,
+            java.time.Duration retryAfter
     ) {
         public static PushSendResult success(String providerMessageId) {
-            return new PushSendResult(true, false, false, providerMessageId, null, null);
+            return new PushSendResult(true, false, false, providerMessageId, null, null, null);
         }
 
         public static PushSendResult retryableFailure(String errorCode, String errorMessage) {
-            return new PushSendResult(false, true, false, null, errorCode, errorMessage);
+            return new PushSendResult(false, true, false, null, errorCode, errorMessage, null);
         }
 
         public static PushSendResult invalidToken(String errorCode, String errorMessage) {
-            return new PushSendResult(false, false, true, null, errorCode, errorMessage);
+            return new PushSendResult(false, false, true, null, errorCode, errorMessage, null);
         }
 
         public static PushSendResult failed(String errorCode, String errorMessage) {
-            return new PushSendResult(false, false, false, null, errorCode, errorMessage);
+            return new PushSendResult(false, false, false, null, errorCode, errorMessage, null);
+        }
+
+        /** FCM이 응답 헤더 Retry-After로 알려 준 대기 시간을 붙인다. null이면 없음. */
+        public PushSendResult withRetryAfter(java.time.Duration retryAfter) {
+            return new PushSendResult(success, retryable, invalidToken, providerMessageId, errorCode, errorMessage, retryAfter);
         }
     }
 }

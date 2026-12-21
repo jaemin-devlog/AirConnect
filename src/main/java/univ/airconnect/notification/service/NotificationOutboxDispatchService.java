@@ -31,6 +31,13 @@ import org.springframework.transaction.annotation.Propagation;
  *
  * Starts the asynchronous provider call while authorization locks are held, then
  * releases DB locks before awaiting the provider response. Completion is fenced per attempt.
+ *
+ * <p>한 묶음의 발송을 모두 시작한 뒤 응답을 한꺼번에 기다린다. 기다리는 동안 DB 연결과 락은 쥐지 않고,
+ * 요청 스레드나 발송 스레드를 늘리지 않는다. 동시 요청은 Firebase SDK가 원래 갖고 있는 스레드 풀(100개)과
+ * 연결 풀(FCM 주소당 최대 100개)로 나간다. 묶음 크기 100도 이 한도와 같다.</p>
+ *
+ * <p>묶음 전체가 FCM 쪽 오류로만 실패하면 FCM 장애로 보고, 그 시도는 시도 횟수에 넣지 않고 되돌린다.
+ * 장애가 길어져도 알림이 시도 3번을 다 써서 FAILED로 끝나지 않게 하기 위함이다.</p>
  */
 @Slf4j
 @Service
@@ -49,6 +56,20 @@ public class NotificationOutboxDispatchService {
     static final String CHAT_PUSH_PAYLOAD_INVALID = "CHAT_PUSH_PAYLOAD_INVALID";
 
     private static final int MAX_ATTEMPTS = 3;
+    /**
+     * 이 오류들은 특정 알림이 아니라 FCM 쪽 상태(장애, 응답 없음, 전송 한도 초과)를 뜻한다.
+     * 한도 초과(QUOTA_EXCEEDED, RESOURCE_EXHAUSTED)는 기기 하나에 몰린 경우에도 오지만, 묶음 전체가
+     * 성공 없이 이 오류로 실패할 때만 멈추므로 기기 하나의 한도 초과로는 발송이 멈추지 않는다.
+     * THIRD_PARTY_AUTH_ERROR(APNs 인증서 문제)는 기다려도 풀리지 않는 설정 문제라서 넣지 않는다.
+     */
+    private static final java.util.Set<String> PROVIDER_OUTAGE_CODES = java.util.Set.of(
+            "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "PROVIDER_FAILURE", "INTERRUPTED",
+            "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED");
+    /** FCM 문서: 한도 초과(429)는 Retry-After가 없으면 최소 1분 뒤에 다시 보낸다. */
+    private static final java.util.Set<String> QUOTA_CODES = java.util.Set.of("QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED");
+    private static final java.time.Duration QUOTA_MIN_PAUSE = java.time.Duration.ofMinutes(1);
+    /** 장애로 되돌리는 것은 생성 후 이 시간까지만. 그 뒤로는 기존처럼 시도 횟수를 센다. */
+    private static final java.time.Duration MAX_OUTAGE_HOLD = java.time.Duration.ofHours(24);
     private static final String CHAT_NOTIFICATION_TYPE = "CHAT_MESSAGE_RECEIVED";
     private static final String SYSTEM_ANNOUNCEMENT_TYPE = "SYSTEM_ANNOUNCEMENT";
     private static final String ADMIN_USER_ACTION_KIND = "ADMIN_USER_ACTION";
@@ -63,6 +84,8 @@ public class NotificationOutboxDispatchService {
     private final ChatRoomMemberRepository chatRoomMemberRepository;
     private final ChatMessageRepository chatMessageRepository;
     private final PlatformTransactionManager transactionManager;
+    /** 한 묶음의 응답을 기다리는 최대 시간. 묶음 안의 발송은 동시에 진행되므로 건별 30초가 아니라 묶음 전체에 30초다. */
+    private java.time.Duration waitTimeout = java.time.Duration.ofSeconds(30);
 
     private TransactionTemplate newTransaction() {
         var template = new TransactionTemplate(transactionManager);
@@ -74,25 +97,106 @@ public class NotificationOutboxDispatchService {
                            CompletableFuture<PushNotificationSender.PushSendResult> future) {}
 
 
+    /** 한 묶음을 보낸 결과. 워커는 providerOutage로 발송을 잠시 멈출지 정한다. */
+    public record BatchOutcome(int attempted, int succeeded, boolean providerOutage, LocalDateTime retryAt) {
+        static final BatchOutcome EMPTY = new BatchOutcome(0, 0, false, null);
+    }
+
     /**
      * PROCESSING outbox 한 건을 잠근 뒤 현재 수신 자격을 검증하고 발송한다.
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void dispatch(Long outboxId) {
-        Attempt attempt = newTransaction().execute(status -> begin(outboxId));
-        if (attempt == null) return;
-        PushNotificationSender.PushSendResult result;
+        dispatchAll(java.util.List.of(outboxId), null);
+    }
+
+    /**
+     * PROCESSING outbox 묶음을 한 건씩 잠가 검증하고 발송을 시작한 뒤, 응답은 한꺼번에 기다린다.
+     *
+     * @param outagePause FCM 장애로 판단했을 때 되돌린 알림을 다시 꺼내기까지 둘 간격(응답을 다 받은 시점부터).
+     *                    FCM이 Retry-After를 줬으면 그보다 일찍 꺼내지 않고, 한도 초과(429)면 최소 1분을 둔다.
+     *                    null이면 장애 판단을 하지 않는다.
+     */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public BatchOutcome dispatchAll(java.util.List<Long> outboxIds, java.time.Duration outagePause) {
+        java.util.List<Attempt> attempts = new java.util.ArrayList<>(outboxIds.size());
+        for (Long outboxId : outboxIds) {
+            try {
+                Attempt attempt = newTransaction().execute(status -> begin(outboxId));
+                if (attempt != null) attempts.add(attempt);
+            } catch (RuntimeException e) {
+                log.error("Notification outbox dispatch escaped item boundary: outboxId={}", outboxId, e);
+            }
+        }
+        if (attempts.isEmpty()) return BatchOutcome.EMPTY;
+
+        // 모든 발송이 이미 동시에 진행 중이므로, 마감 시각 하나를 두고 차례로 받으면 한꺼번에 기다리는 것과 같다.
+        long deadline = System.nanoTime() + waitTimeout.toNanos();
+        java.util.List<PushNotificationSender.PushSendResult> results = new java.util.ArrayList<>(attempts.size());
+        for (Attempt attempt : attempts) {
+            results.add(await(attempt, deadline));
+        }
+
+        int succeeded = 0;
+        int outageFailures = 0;
+        for (var result : results) {
+            if (result.success()) succeeded++;
+            else if (isProviderOutage(result)) outageFailures++;
+        }
+        boolean providerOutage = outagePause != null && succeeded == 0
+                && outageFailures > 0 && outageFailures * 2 >= results.size();
+        LocalDateTime outageRetryAt = providerOutage ? LocalDateTime.now().plus(outagePauseFor(outagePause, results)) : null;
+
+        for (int i = 0; i < attempts.size(); i++) {
+            Attempt attempt = attempts.get(i);
+            var result = results.get(i);
+            try {
+                newTransaction().executeWithoutResult(status -> complete(attempt, result, providerOutage, outageRetryAt));
+            } catch (RuntimeException e) {
+                log.error("Notification outbox completion failed: outboxId={}", attempt.id(), e);
+            }
+        }
+        if (providerOutage) {
+            log.warn("FCM outage suspected; deferred without consuming attempts: count={}, firstError={}",
+                    outageFailures, results.get(0).errorCode());
+        }
+        return new BatchOutcome(attempts.size(), succeeded, providerOutage, outageRetryAt);
+    }
+
+    private PushNotificationSender.PushSendResult await(Attempt attempt, long deadlineNanos) {
         try {
             // No application transaction/row lock is held while waiting for FCM.
-            result = attempt.future().get(30, TimeUnit.SECONDS);
+            long remaining = Math.max(0, deadlineNanos - System.nanoTime());
+            return attempt.future().get(remaining, TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            result = PushNotificationSender.PushSendResult.retryableFailure("INTERRUPTED", "Push wait interrupted");
+            attempt.future().cancel(true);
+            return PushNotificationSender.PushSendResult.retryableFailure("INTERRUPTED", "Push wait interrupted");
+        } catch (TimeoutException timeout) {
+            // 응답을 더 기다리지 않는다. SDK 요청도 함께 취소해 나중에 늦게 재시도되지 않게 한다.
+            attempt.future().cancel(true);
+            return PushNotificationSender.PushSendResult.retryableFailure("PROVIDER_FAILURE", timeout.toString());
         } catch (Exception failure) {
-            result = PushNotificationSender.PushSendResult.retryableFailure("PROVIDER_FAILURE", failure.toString());
+            return PushNotificationSender.PushSendResult.retryableFailure("PROVIDER_FAILURE", failure.toString());
         }
-        var completedResult = result;
-        newTransaction().executeWithoutResult(status -> complete(attempt, completedResult));
+    }
+
+    private java.time.Duration outagePauseFor(java.time.Duration pause, java.util.List<PushNotificationSender.PushSendResult> results) {
+        java.time.Duration effective = pause;
+        for (var result : results) {
+            if (!isProviderOutage(result)) continue;
+            if (QUOTA_CODES.contains(result.errorCode()) && effective.compareTo(QUOTA_MIN_PAUSE) < 0) {
+                effective = QUOTA_MIN_PAUSE;
+            }
+            if (result.retryAfter() != null && effective.compareTo(result.retryAfter()) < 0) {
+                effective = result.retryAfter();
+            }
+        }
+        return effective;
+    }
+
+    private boolean isProviderOutage(PushNotificationSender.PushSendResult result) {
+        return result.retryable() && result.errorCode() != null && PROVIDER_OUTAGE_CODES.contains(result.errorCode());
     }
 
     private Attempt begin(Long outboxId) {
@@ -258,10 +362,16 @@ public class NotificationOutboxDispatchService {
         return null;
     }
 
-    private void complete(Attempt attempt, PushNotificationSender.PushSendResult result) {
+    private void complete(Attempt attempt, PushNotificationSender.PushSendResult result,
+                          boolean providerOutage, LocalDateTime outageRetryAt) {
         var outbox = notificationOutboxRepository.findByIdForUpdate(attempt.id()).orElse(null);
         if (outbox == null || outbox.getStatus() != NotificationDeliveryStatus.PROCESSING
                 || !attempt.token().equals(outbox.getDispatchToken())) return;
+        if (providerOutage && isProviderOutage(result) && outbox.getCreatedAt() != null
+                && outbox.getCreatedAt().isAfter(LocalDateTime.now().minus(MAX_OUTAGE_HOLD))) {
+            outbox.deferForProviderOutage(result.errorCode(), result.errorMessage(), outageRetryAt);
+            return;
+        }
         if (result.success()) {
             outbox.markSent(result.providerMessageId());
         } else if (result.invalidToken()) {

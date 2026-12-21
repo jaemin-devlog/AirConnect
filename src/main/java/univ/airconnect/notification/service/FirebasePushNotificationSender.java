@@ -36,6 +36,8 @@ import java.util.Set;
 public class FirebasePushNotificationSender implements PushNotificationSender {
 
     private static final String NOTIFICATION_TYPE_KEY = "notificationType";
+    /** Retry-After가 이보다 길면 이 값까지만 기다린다. */
+    private static final java.time.Duration MAX_RETRY_AFTER = java.time.Duration.ofHours(1);
     private static final String CHAT_MESSAGE_RECEIVED_TYPE = "CHAT_MESSAGE_RECEIVED";
     private static final String TEAM_MEMBER_JOINED_TYPE = "TEAM_MEMBER_JOINED";
     private static final String TEAM_MEMBER_LEFT_TYPE = "TEAM_MEMBER_LEFT";
@@ -79,7 +81,13 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
 
         var result = new java.util.concurrent.CompletableFuture<PushSendResult>();
         try {
-            com.google.api.core.ApiFutures.addCallback(firebaseMessaging.sendAsync(buildMessage(outbox, platform)),
+            var providerCall = firebaseMessaging.sendAsync(buildMessage(outbox, platform));
+            // 워커가 기다리기를 포기하면(cancel) SDK 쪽 요청도 멈춘다. 그대로 두면 SDK가 뒤늦게 재시도해
+            // 워커의 재발송과 겹쳐 같은 알림이 두 번 갈 수 있다.
+            result.whenComplete((ignored, failure) -> {
+                if (result.isCancelled()) providerCall.cancel(true);
+            });
+            com.google.api.core.ApiFutures.addCallback(providerCall,
                     new com.google.api.core.ApiFutureCallback<String>() {
                         public void onSuccess(String id) { result.complete(PushSendResult.success(id)); }
                         public void onFailure(Throwable failure) {
@@ -100,12 +108,16 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
     private Message buildMessage(NotificationOutbox outbox, PushPlatform platform) {
         Map<String, String> data = buildDataMap(outbox.getDataJson());
         boolean androidChat = platform == PushPlatform.ANDROID && isChatMessageReceived(data);
+        String displayKey = displayKey(outbox);
 
+        ApnsConfig.Builder apns = ApnsConfig.builder().putHeader("apns-priority", "10");
+        if (displayKey != null) {
+            apns.putHeader("apns-collapse-id", displayKey);
+        }
         Message.Builder builder = Message.builder()
                 .setToken(outbox.getTargetToken())
-                .setAndroidConfig(buildAndroidConfig(data))
-                .setApnsConfig(ApnsConfig.builder()
-                        .putHeader("apns-priority", "10")
+                .setAndroidConfig(buildAndroidConfig(data, displayKey))
+                .setApnsConfig(apns
                         .setAps(Aps.builder()
                                 .setSound("default")
                                 .build())
@@ -124,7 +136,16 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
         return builder.build();
     }
 
-    private AndroidConfig buildAndroidConfig(Map<String, String> data) {
+    /**
+     * 같은 알림이 두 번 전달돼도 기기에는 한 번만 보이게 하는 표시 키다(Android 알림 tag, APNs collapse-id).
+     * 발송은 최소 한 번(at-least-once)이라, FCM이 받았지만 응답이 끊겨 다시 보내는 경우가 남기 때문이다.
+     * 알림마다 다른 값이라 서로 다른 알림이 합쳐지지는 않는다.
+     */
+    private static String displayKey(NotificationOutbox outbox) {
+        return outbox.getNotificationId() == null ? null : "notification-" + outbox.getNotificationId();
+    }
+
+    private AndroidConfig buildAndroidConfig(Map<String, String> data, String displayKey) {
         String notificationType = data.get(NOTIFICATION_TYPE_KEY);
 
         if (isChatMessageReceived(data)) {
@@ -134,6 +155,9 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
         }
 
         AndroidNotification.Builder notificationBuilder = AndroidNotification.builder();
+        if (displayKey != null) {
+            notificationBuilder.setTag(displayKey);
+        }
         AndroidConfig.Builder androidConfigBuilder = AndroidConfig.builder();
         if (isLowValueTeamActivity(notificationType)) {
             notificationBuilder.setPriority(AndroidNotification.Priority.LOW);
@@ -226,9 +250,35 @@ public class FirebasePushNotificationSender implements PushNotificationSender {
             return PushSendResult.invalidToken(errorCode, errorMessage);
         }
         if (isRetryableFailure(platformErrorCode, messagingErrorCode)) {
-            return PushSendResult.retryableFailure(errorCode, errorMessage);
+            return PushSendResult.retryableFailure(errorCode, errorMessage).withRetryAfter(retryAfter(e));
         }
         return PushSendResult.failed(errorCode, errorMessage);
+    }
+
+    /** FCM 응답의 Retry-After(초 단위)를 읽는다. 없거나 읽을 수 없으면 null. */
+    static java.time.Duration retryAfter(FirebaseMessagingException e) {
+        com.google.firebase.IncomingHttpResponse response = e.getHttpResponse();
+        return response == null ? null : retryAfter(response.getHeaders());
+    }
+
+    static java.time.Duration retryAfter(Map<String, Object> headers) {
+        if (headers == null) return null;
+        Object value = null;
+        for (Map.Entry<String, Object> header : headers.entrySet()) {
+            if ("retry-after".equalsIgnoreCase(header.getKey())) {
+                value = header.getValue();
+                break;
+            }
+        }
+        if (value instanceof java.util.List<?> values) value = values.isEmpty() ? null : values.get(0);
+        if (value == null) return null;
+        try {
+            long seconds = Long.parseLong(value.toString().trim());
+            if (seconds <= 0) return null;
+            return java.time.Duration.ofSeconds(Math.min(seconds, MAX_RETRY_AFTER.toSeconds()));
+        } catch (NumberFormatException httpDate) {
+            return null; // FCM은 초 단위로 준다. 날짜 형식은 무시하고 기본 간격을 쓴다.
+        }
     }
 
     static boolean isInvalidTokenFailure(String messagingErrorCode) {

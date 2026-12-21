@@ -35,6 +35,33 @@ class FirebasePushNotificationSenderTest {
     }
 
     @Test
+    void retryAfterHeaderIsReadInSecondsAndIgnoredWhenMissingOrNotANumber() {
+        assertThat(FirebasePushNotificationSender.retryAfter(Map.<String, Object>of("retry-after", java.util.List.of("120"))))
+                .isEqualTo(java.time.Duration.ofSeconds(120));
+        assertThat(FirebasePushNotificationSender.retryAfter(Map.<String, Object>of("Retry-After", "30")))
+                .isEqualTo(java.time.Duration.ofSeconds(30));
+        assertThat(FirebasePushNotificationSender.retryAfter(Map.<String, Object>of("retry-after", "86400")))
+                .isEqualTo(java.time.Duration.ofHours(1));
+        assertThat(FirebasePushNotificationSender.retryAfter(Map.<String, Object>of("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT"))).isNull();
+        assertThat(FirebasePushNotificationSender.retryAfter(Map.<String, Object>of())).isNull();
+    }
+
+    @Test
+    void cancellingTheReturnedFutureAlsoCancelsTheSdkCall() {
+        com.google.api.core.SettableApiFuture<String> providerCall = com.google.api.core.SettableApiFuture.create();
+        when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(providerCall);
+        NotificationOutbox outbox = NotificationOutbox.create(1L, 2L, 3L, PushProvider.FCM, "token", "title", "body",
+                "{\"notificationType\":\"SYSTEM_ANNOUNCEMENT\"}", java.time.LocalDateTime.now());
+
+        FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());
+
+        var result = sender.sendAsync(outbox, PushPlatform.ANDROID);
+        result.cancel(true);
+
+        assertThat(providerCall.isCancelled()).isTrue();
+    }
+
+    @Test
     void send_usesHighPriorityDataOnlyMessageForAndroidChat() throws Exception {
         when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(com.google.api.core.ApiFutures.immediateFuture("provider-message-id"));
         FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());
@@ -109,8 +136,24 @@ class FirebasePushNotificationSenderTest {
         Object androidNotification = ReflectionTestUtils.getField(androidConfig, "notification");
         assertThat(ReflectionTestUtils.getField(androidNotification, "sound")).isEqualTo("default");
         assertThat(ReflectionTestUtils.getField(androidNotification, "channelId")).isNull();
-        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isNull();
+        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isEqualTo("notification-1041");
         assertThat(ReflectionTestUtils.getField(androidNotification, "priority")).isNull();
+    }
+
+    @Test
+    void send_marksEachNotificationSoADuplicateDeliveryReplacesTheFirstOnTheDevice() throws Exception {
+        when(firebaseMessaging.sendAsync(any(Message.class))).thenReturn(com.google.api.core.ApiFutures.immediateFuture("provider-message-id"));
+        FirebasePushNotificationSender sender = new FirebasePushNotificationSender(firebaseMessaging, new ObjectMapper());
+
+        sender.send(outbox("{\"notificationType\":\"SYSTEM_ANNOUNCEMENT\"}"), PushPlatform.IOS);
+
+        Message message = captureMessage();
+        Object apnsConfig = ReflectionTestUtils.getField(message, "apnsConfig");
+        @SuppressWarnings("unchecked")
+        Map<String, String> headers = (Map<String, String>) ReflectionTestUtils.getField(apnsConfig, "headers");
+        assertThat(headers).containsEntry("apns-collapse-id", "notification-1041").containsEntry("apns-priority", "10");
+        Object androidNotification = ReflectionTestUtils.getField(ReflectionTestUtils.getField(message, "androidConfig"), "notification");
+        assertThat(ReflectionTestUtils.getField(androidNotification, "tag")).isEqualTo("notification-1041");
     }
 
     @Test
