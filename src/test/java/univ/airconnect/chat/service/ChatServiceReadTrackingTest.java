@@ -84,8 +84,6 @@ class ChatServiceReadTrackingTest {
                 chatMessageRepository,
                 chatRoomMemberRepository,
                 userRepository,
-                redisMessageListener,
-                redisSubscriber,
                 redisTemplate,
                 messagingTemplate,
                 objectMapper,
