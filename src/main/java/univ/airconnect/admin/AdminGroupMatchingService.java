@@ -145,9 +145,9 @@ public class AdminGroupMatchingService {
         var queue = queueObserver.observe(team.getTeamSize(), teamId);
         if (team.getStatus() == GTemporaryTeamRoomStatus.QUEUE_WAITING) {
             if (team.getQueuedAt() == null) observations.add("DB 대기 시작 시각이 없습니다.");
-            if ("NOT_OBSERVED".equals(queue.presence())) observations.add("DB는 대기 중이지만 Redis 조회 범위에서는 이 팀을 관찰하지 못했습니다.");
-        } else if ("FOUND".equals(queue.presence())) observations.add("DB는 대기 상태가 아니지만 Redis 목록에 이 팀이 있습니다.");
-        if (queue.occurrences() > 1 || queue.invalidCount() > 0) observations.add("Redis 조회 표본에 중복 팀 또는 해석할 수 없는 항목이 있습니다.");
+            if ("NOT_OBSERVED".equals(queue.presence())) observations.add("DB는 대기 중이지만 대기열 조회 범위에서는 이 팀을 관찰하지 못했습니다.");
+        } else if ("FOUND".equals(queue.presence())) observations.add("DB는 대기 상태가 아니지만 대기열 목록에 이 팀이 있습니다.");
+        if (queue.occurrences() > 1 || queue.invalidCount() > 0) observations.add("대기열 조회 표본에 중복 팀 또는 해석할 수 없는 항목이 있습니다.");
         return new Detail(summary(team), stage, observations, participants, activeCount, readyCount,
                 temporary, matches, finals, truncated, queue, Instant.now());
     }

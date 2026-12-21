@@ -95,8 +95,27 @@ public interface GTemporaryTeamRoomRepository extends JpaRepository<GTemporaryTe
     );
 
     /**
+     * 팀 인원만 조회한다. 엔티티를 영속성 컨텍스트에 올리지 않으므로,
+     * 이후 큐 락과 팀 행 락을 잡은 뒤 읽는 팀 상태가 이 조회 때문에 오래된 값으로 남지 않는다.
+     */
+    @Query("select t.teamSize from GTemporaryTeamRoom t where t.id = :teamRoomId")
+    Optional<GTeamSize> findTeamSizeById(@Param("teamRoomId") Long teamRoomId);
+
+    /**
+     * 대기 중인 팀 ID를 대기 순서(queuedAt, id)대로 조회한다. 매칭 대기열의 기준이다.
+     * 큐 락을 잡은 뒤에 호출한다. 엔티티를 올리지 않고 ID만 읽어, 이후 PK 순서로 잠근 행을 최신 값으로 읽게 한다.
+     */
+    @Query("""
+            select t.id
+            from GTemporaryTeamRoom t
+            where t.status = univ.airconnect.groupmatching.domain.GTemporaryTeamRoomStatus.QUEUE_WAITING
+              and t.teamSize = :teamSize
+            order by t.queuedAt asc, t.id asc
+            """)
+    List<Long> findQueueWaitingRoomIds(@Param("teamSize") GTeamSize teamSize);
+
+    /**
      * 현재 큐 대기 중인 팀을 DB 기준 순서대로 모두 조회한다.
-     * Redis 유실 또는 재구성이 필요할 때 기준 목록으로 사용한다.
      */
     @Query("""
             select t

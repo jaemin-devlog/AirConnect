@@ -5,8 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -26,11 +25,13 @@ import univ.airconnect.groupmatching.domain.GTeamGender;
 import univ.airconnect.groupmatching.domain.GTeamSize;
 import univ.airconnect.groupmatching.domain.GTemporaryTeamRoomStatus;
 import univ.airconnect.groupmatching.domain.entity.GFinalGroupChatRoom;
+import univ.airconnect.groupmatching.domain.entity.GMatchingQueueLock;
 import univ.airconnect.groupmatching.domain.entity.GMatchResult;
 import univ.airconnect.groupmatching.domain.entity.GTemporaryTeamMember;
 import univ.airconnect.groupmatching.domain.entity.GTemporaryTeamRoom;
 import univ.airconnect.groupmatching.repository.GFinalGroupChatRoomRepository;
 import univ.airconnect.groupmatching.repository.GMatchResultRepository;
+import univ.airconnect.groupmatching.repository.GMatchingQueueLockRepository;
 import univ.airconnect.groupmatching.repository.GTemporaryTeamMemberRepository;
 import univ.airconnect.groupmatching.repository.GTemporaryTeamRoomRepository;
 import univ.airconnect.matching.dto.response.MatchingCandidateResponse;
@@ -52,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +62,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.security.SecureRandom;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -82,18 +85,7 @@ public class GMatchingService {
 
     private static final int FULL_QUEUE_SCAN = -1;
     private static final SecureRandom INVITE_CODE_RANDOM = new SecureRandom();
-    private static final Duration MATCH_PROCESS_LOCK_TTL = Duration.ofSeconds(5);
-    private static final DefaultRedisScript<Long> RELEASE_PROCESS_LOCK_SCRIPT = new DefaultRedisScript<>("""
-            if redis.call('get', KEYS[1]) == ARGV[1] then
-                return redis.call('del', KEYS[1])
-            else
-                return 0
-            end
-            """, Long.class);
     private static final Duration MATCH_FINALIZATION_DELAY = Duration.ofSeconds(1);
-    private static final Duration QUEUE_TOKEN_TTL = Duration.ofHours(12);
-    private static final int PROCESS_LOCK_RETRY_COUNT = 20;
-    private static final long PROCESS_LOCK_RETRY_DELAY_MS = 50L;
     private static final String MATCH_COMPLETED_FINAL_CHAT_CREATED_MESSAGE =
             "\uB9E4\uCE6D\uC774 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uCD5C\uC885 \uADF8\uB8F9 \uCC44\uD305\uBC29\uC774 \uC0DD\uC131\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
 
@@ -107,11 +99,14 @@ public class GMatchingService {
     private final GMatchingEventPublisher matchingEventPublisher;
     private final NotificationService notificationService;
     private final ObjectMapper objectMapper;
-    private final RedisTemplate<String, Object> redisTemplate;
+    private final GMatchingQueueLockRepository queueLockRepository;
     private final AnalyticsService analyticsService;
     private final TicketLedgerRepository ticketLedgerRepository;
     private final PlatformTransactionManager transactionManager;
     private final UserBlockPolicyService userBlockPolicyService;
+
+    /** 락 행이 있는 것을 확인한 팀 인원. 서버가 뜬 뒤 인원별로 한 번만 확인한다. */
+    private final Set<GTeamSize> knownQueueLockRows = ConcurrentHashMap.newKeySet();
 
     @Value("${app.upload.profile-image-url-base:http://localhost:8080/api/v1/users/profile-images}")
     private String imageUrlBase;
@@ -195,19 +190,40 @@ public class GMatchingService {
     }
 
     /**
-     * Step 3. 방장이 매칭을 시작하고 Redis 큐에 등록한다.
+     * Step 3. 방장이 매칭을 시작하고 대기열(MySQL QUEUE_WAITING)에 등록한다.
      * - DB 상태를 QUEUE_WAITING 으로 바꾼다.
-     * - Redis 리스트에 teamRoomId 를 넣는다.
+     * - 잠금 순서: 인원별 큐 락 → 자기 팀 행 → 대기 중인 다른 팀 행(PK 순서). 대기열을 바꾸는 모든 경로가 같은 순서다.
      * - 등록 직후 가능한 매칭을 즉시 연속 처리한다.
      */
-    @Transactional
     public QueueSnapshot startMatching(Long teamRoomId, Long requestUserId) {
-        GTemporaryTeamRoom teamRoom = temporaryTeamRoomRepository.findByIdForUpdate(teamRoomId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.TEAM_ROOM_NOT_FOUND));
+        GTeamSize teamSize = prepareQueueLock(teamRoomId);
+        StartOutcome outcome = inQueueTransaction(() -> startMatchingUnderQueueLock(teamRoomId, requestUserId, teamSize));
+        if (outcome.newlyQueued()) {
+            // 분석 이벤트는 REQUIRES_NEW라 DB 연결을 하나 더 빌린다. 큐 락과 팀 행 락을 쥔 채 빌리면
+            // 락을 기다리며 연결을 쥔 요청들 때문에 풀이 바닥나 서로 막히므로, 커밋해 연결을 돌려준 뒤에 남긴다.
+            analyticsService.trackServerEvent(
+                    AnalyticsEventType.GROUP_QUEUE_STARTED,
+                    requestUserId,
+                    Map.of(
+                            "teamRoomId", teamRoomId,
+                            "teamSize", teamSize.name(),
+                            "status", outcome.snapshot().status()
+                    )
+            );
+        }
+        return outcome.snapshot();
+    }
+
+    private record StartOutcome(QueueSnapshot snapshot, boolean newlyQueued) {
+    }
+
+    private StartOutcome startMatchingUnderQueueLock(Long teamRoomId, Long requestUserId, GTeamSize teamSize) {
+        lockQueue(teamSize);
+        GTemporaryTeamRoom teamRoom = lockTeamRoomOfQueue(teamRoomId, teamSize);
 
         validateLeaderMembership(teamRoom, teamRoomId, requestUserId);
         if (teamRoom.getStatus() == GTemporaryTeamRoomStatus.QUEUE_WAITING) {
-            return buildQueueSnapshot(teamRoom);
+            return new StartOutcome(buildQueueSnapshot(teamRoom), false);
         }
         if (!teamRoom.getStatus().canEnterQueue()) {
             throw new BusinessException(ErrorCode.TEAM_ROOM_STATE_INVALID);
@@ -226,82 +242,70 @@ public class GMatchingService {
         }
         String queueToken = UUID.randomUUID().toString();
 
+        // 대기열은 MySQL의 QUEUE_WAITING 행이다. 상태를 바꾸면 곧 대기열에 들어간 것이고,
+        // 큐 락을 커밋까지 쥐고 있으므로 다음 요청은 이 변경이 커밋된 대기열을 본다.
         teamRoom.startQueue(requestUserId, queueToken);
-
-        QueueSnapshot snapshot = withQueueLockOrThrow(teamRoom.getTeamSize(), () -> {
-            enqueueRoom(teamRoom.getTeamSize(), teamRoom.getId(), queueToken);
-            processQueueUntilStableUnderLock(teamRoom.getTeamSize());
-            return buildQueueSnapshot(teamRoom);
-        });
-        publishWaitingQueueSnapshots(teamRoom.getTeamSize());
+        processQueueUntilStableUnderLock(teamSize);
+        QueueSnapshot snapshot = buildQueueSnapshot(teamRoom);
+        publishWaitingQueueSnapshots(teamSize);
         notifyMatchingStarted(teamRoom, requestUserId, queueToken, snapshot);
-        analyticsService.trackServerEvent(
-                AnalyticsEventType.GROUP_QUEUE_STARTED,
-                requestUserId,
-                Map.of(
-                        "teamRoomId", teamRoomId,
-                        "teamSize", teamRoom.getTeamSize().name(),
-                        "status", snapshot.status()
-                )
-        );
-        return snapshot;
+        return new StartOutcome(snapshot, true);
     }
 
     /**
      * 매칭 대기를 취소한다.
      */
-    @Transactional
     public GTemporaryTeamRoom leaveMatchingQueue(Long teamRoomId, Long requestUserId) {
-        GTemporaryTeamRoom teamRoom = temporaryTeamRoomRepository.findByIdForUpdate(teamRoomId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.TEAM_ROOM_NOT_FOUND));
+        GTeamSize teamSize = prepareQueueLock(teamRoomId);
+        return inQueueTransaction(() -> {
+            lockQueue(teamSize);
+            GTemporaryTeamRoom teamRoom = lockTeamRoomOfQueue(teamRoomId, teamSize);
 
-        validateActiveMembership(teamRoomId, requestUserId);
+            validateActiveMembership(teamRoomId, requestUserId);
 
-        if (teamRoom.getStatus().canModifyMembers()) {
+            if (teamRoom.getStatus().canModifyMembers()) {
+                return teamRoom;
+            }
+            String queueToken = teamRoom.getQueueToken();
+            teamRoom.leaveQueue();
+
+            matchingEventPublisher.publishStatus(teamRoomId, teamRoom.getStatus().name());
+            publishWaitingQueueSnapshots(teamSize);
+            notifyMatchingStopped(teamRoom, requestUserId, queueToken);
             return teamRoom;
-        }
-        String queueToken = teamRoom.getQueueToken();
-        teamRoom.leaveQueue();
-
-        withQueueLockOrThrow(teamRoom.getTeamSize(), () -> {
-            removeRoomFromRedisQueue(teamRoom.getTeamSize(), teamRoom.getId(), queueToken);
-            return null;
         });
-        matchingEventPublisher.publishStatus(teamRoomId, teamRoom.getStatus().name());
-        publishWaitingQueueSnapshots(teamRoom.getTeamSize());
-        notifyMatchingStopped(teamRoom, requestUserId, queueToken);
-        return teamRoom;
     }
 
-    @Transactional
+    /**
+     * 워커가 1초마다 호출한다. 대기열이 MySQL 하나라 맞출 Redis가 없고, 대기 팀의 큐 메타데이터만 복구한다.
+     * 요청이 큐 락을 쥐고 있으면 기다리지 않고 건너뛴다(그 요청이 대기열을 처리한다).
+     */
     public QueueReconcileResult reconcileQueue(GTeamSize teamSize) {
         if (teamSize == null) {
             throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
         }
-        return withQueueLock(teamSize, () -> reconcileQueueUnderLock(teamSize))
-                .orElseGet(() -> QueueReconcileResult.lockBusy(teamSize));
+        ensureQueueLockRow(teamSize);
+        return inQueueTransaction(() -> tryLockQueue(teamSize)
+                ? reconcileQueueUnderLock(teamSize)
+                : QueueReconcileResult.lockBusy(teamSize));
     }
 
-    @Transactional
     public int processQueueUntilStable(GTeamSize teamSize) {
         if (teamSize == null) {
             throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
         }
-        int matchedCount = 0;
-
-        while (true) {
-            MatchSuccessResult matchResult = withQueueLock(
-                    teamSize,
-                    () -> processQueueUnderLock(teamSize, FULL_QUEUE_SCAN)
-            ).orElse(null);
-            if (matchResult == null) {
-                if (matchedCount > 0) {
-                    publishWaitingQueueSnapshots(teamSize);
-                }
-                return matchedCount;
+        ensureQueueLockRow(teamSize);
+        Integer matchedCount = inQueueTransaction(() -> {
+            if (!tryLockQueue(teamSize)) {
+                return 0;
             }
-            matchedCount++;
-        }
+            int matched = processQueueUntilStableUnderLock(teamSize);
+            if (matched > 0) {
+                publishWaitingQueueSnapshots(teamSize);
+            }
+            return matched;
+        });
+        return matchedCount == null ? 0 : matchedCount;
     }
 
     /** 현재 팀의 큐 상태를 조회한다. */
@@ -337,7 +341,7 @@ public class GMatchingService {
             return QueueSnapshot.statusOnly(teamRoomId, teamRoom.getStatus().name());
         }
 
-        // 같은 인원/성별의 팀들이 상대 팀을 기다리는 순번. Redis 잔여 항목은 포함하지 않는다.
+        // 같은 인원/성별의 팀들이 상대 팀을 기다리는 순번.
         List<Long> queueRoomIds = temporaryTeamRoomRepository.findAllQueueWaitingRooms(teamRoom.getTeamSize())
                 .stream()
                 .filter(room -> room.getTeamGender() == teamRoom.getTeamGender())
@@ -355,22 +359,24 @@ public class GMatchingService {
 
     /**
      * 매칭 큐를 한 번 처리한다.
-     * - Redis 대기열 순서대로 후보 팀을 읽는다.
-     * - 상태가 달라진 오래된 엔트리는 Redis 에서 정리한다.
+     * - MySQL 대기 순서(queuedAt, id)대로 후보 팀을 읽는다.
+     * - 큐 락을 잡지 못하면(다른 요청이 처리 중) 건너뛴다.
      */
-    @Transactional
     public MatchSuccessResult processQueue(GTeamSize teamSize, int scanSize) {
         if (teamSize == null) {
             throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
         }
-        MatchSuccessResult result = withQueueLock(
-                teamSize,
-                () -> processQueueUnderLock(teamSize, scanSize)
-        ).orElse(null);
-        if (result != null) {
-            publishWaitingQueueSnapshots(teamSize);
-        }
-        return result;
+        ensureQueueLockRow(teamSize);
+        return inQueueTransaction(() -> {
+            if (!tryLockQueue(teamSize)) {
+                return null;
+            }
+            MatchSuccessResult result = processQueueUnderLock(teamSize, scanSize);
+            if (result != null) {
+                publishWaitingQueueSnapshots(teamSize);
+            }
+            return result;
+        });
     }
 
     private int processQueueUntilStableUnderLock(GTeamSize teamSize) {
@@ -390,33 +396,22 @@ public class GMatchingService {
             throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
         }
 
-        List<Long> orderedRoomIds = readQueueRoomIds(teamSize, scanSize);
+        // 큐 락을 쥔 상태라 대기 목록이 바뀌지 않는다. 대기 순서대로 ID를 읽고,
+        // 행은 PK 순서로 잠근 뒤(모든 경로가 같은 순서) 대기 순서대로 짝을 찾는다.
+        List<Long> orderedRoomIds = temporaryTeamRoomRepository.findQueueWaitingRoomIds(teamSize);
+        if (scanSize > 0 && orderedRoomIds.size() > scanSize) {
+            orderedRoomIds = orderedRoomIds.subList(0, scanSize);
+        }
+        Map<Long, GTemporaryTeamRoom> lockedRooms = new HashMap<>();
+        for (Long roomId : orderedRoomIds.stream().sorted().toList()) {
+            temporaryTeamRoomRepository.findByIdForUpdate(roomId).ifPresent(room -> lockedRooms.put(roomId, room));
+        }
         List<GTemporaryTeamRoom> queueCandidates = new ArrayList<>();
-        Set<Long> seen = new LinkedHashSet<>();
-
         for (Long roomId : orderedRoomIds) {
-            if (roomId == null) {
-                continue;
+            GTemporaryTeamRoom room = lockedRooms.get(roomId);
+            if (room != null && room.getStatus() == GTemporaryTeamRoomStatus.QUEUE_WAITING) {
+                queueCandidates.add(room);
             }
-
-            if (!seen.add(roomId)) {
-                removeRoomFromRedisQueue(teamSize, roomId, null);
-                continue;
-            }
-
-            Optional<GTemporaryTeamRoom> roomOpt = temporaryTeamRoomRepository.findByIdForUpdate(roomId);
-            if (roomOpt.isEmpty()) {
-                removeRoomFromRedisQueue(teamSize, roomId, null);
-                continue;
-            }
-
-            GTemporaryTeamRoom room = roomOpt.get();
-            if (room.getStatus() != GTemporaryTeamRoomStatus.QUEUE_WAITING) {
-                removeRoomFromRedisQueue(teamSize, roomId, room.getQueueToken());
-                continue;
-            }
-
-            queueCandidates.add(room);
         }
 
         if (queueCandidates.size() < 2) {
@@ -437,7 +432,12 @@ public class GMatchingService {
                 if (hasBlockedPair(candidateMemberIds)) {
                     continue;
                 }
-                return completeMatch(first, second);
+                MatchSuccessResult result = completeMatch(first, second);
+                if (result != null) {
+                    return result;
+                }
+                // 이미 짝지어진 기록이 있는 쌍은 건너뛰고 다음 후보를 본다.
+                // (예전에는 Redis에서 두 팀을 빼서 넘어갔지만, 이제 대기열은 MySQL 상태 그대로다.)
             }
         }
 
@@ -489,32 +489,30 @@ public class GMatchingService {
     /**
      * 방장이 팀방 자체를 해산한다.
      */
-    @Transactional
     public GTemporaryTeamRoom cancelTeamRoom(Long teamRoomId, Long requestUserId) {
-        GTemporaryTeamRoom teamRoom = temporaryTeamRoomRepository.findByIdForUpdate(teamRoomId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.TEAM_ROOM_NOT_FOUND));
+        GTeamSize teamSize = prepareQueueLock(teamRoomId);
+        return inQueueTransaction(() -> {
+            // 대기 중인 팀을 해산하면 대기열이 바뀌므로, 시작이나 중지와 같은 순서(큐 락 → 팀 행)로 잠근다.
+            lockQueue(teamSize);
+            GTemporaryTeamRoom teamRoom = lockTeamRoomOfQueue(teamRoomId, teamSize);
 
-        validateActiveMembership(teamRoomId, requestUserId);
+            validateActiveMembership(teamRoomId, requestUserId);
 
-        User leader = findUserOrThrow(requestUserId);
-        String queueToken = teamRoom.getQueueToken();
-        boolean wasQueueWaiting = teamRoom.getStatus() == GTemporaryTeamRoomStatus.QUEUE_WAITING;
-        teamRoom.cancel(requestUserId);
-        matchingEventPublisher.publishStatus(teamRoomId, teamRoom.getStatus().name());
+            User leader = findUserOrThrow(requestUserId);
+            boolean wasQueueWaiting = teamRoom.getStatus() == GTemporaryTeamRoomStatus.QUEUE_WAITING;
+            teamRoom.cancel(requestUserId);
+            matchingEventPublisher.publishStatus(teamRoomId, teamRoom.getStatus().name());
 
-        List<GTemporaryTeamMember> activeMembers = temporaryTeamMemberRepository
-                .findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(teamRoomId);
-        notifyTeamRoomCancelled(teamRoom, activeMembers, requestUserId, leader.getNickname());
-        markMembersLeft(activeMembers);
-        if (wasQueueWaiting) {
-            withQueueLockOrThrow(teamRoom.getTeamSize(), () -> {
-                removeRoomFromRedisQueue(teamRoom.getTeamSize(), teamRoomId, queueToken);
-                return null;
-            });
-            publishWaitingQueueSnapshots(teamRoom.getTeamSize());
-        }
+            List<GTemporaryTeamMember> activeMembers = temporaryTeamMemberRepository
+                    .findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(teamRoomId);
+            notifyTeamRoomCancelled(teamRoom, activeMembers, requestUserId, leader.getNickname());
+            markMembersLeft(activeMembers);
+            if (wasQueueWaiting) {
+                publishWaitingQueueSnapshots(teamSize);
+            }
 
-        return teamRoom;
+            return teamRoom;
+        });
     }
 
     /** 내가 현재 참여 중인 활성 임시 팀방을 조회한다. */
@@ -602,8 +600,6 @@ public class GMatchingService {
     private MatchSuccessResult completeMatch(GTemporaryTeamRoom first, GTemporaryTeamRoom second) {
         if (matchResultRepository.existsByTeamPairAndStatuses(first.getId(), second.getId(), ACTIVE_MATCH_STATUSES)
                 || finalGroupChatRoomRepository.findByTeamPair(first.getId(), second.getId()).isPresent()) {
-            removeRoomFromRedisQueue(first.getTeamSize(), first.getId(), first.getQueueToken());
-            removeRoomFromRedisQueue(second.getTeamSize(), second.getId(), second.getQueueToken());
             return null;
         }
 
@@ -612,9 +608,6 @@ public class GMatchingService {
 
         validateReadyToFinalize(first, firstMembers);
         validateReadyToFinalize(second, secondMembers);
-
-        String firstQueueToken = first.getQueueToken();
-        String secondQueueToken = second.getQueueToken();
 
         first.markMatched();
         second.markMatched();
@@ -627,8 +620,6 @@ public class GMatchingService {
                 .orElseGet(() -> matchResultRepository.save(GMatchResult.create(first.getId(), second.getId())));
 
         if (shouldDelayMatchFinalization()) {
-            removeRoomFromRedisQueue(first.getTeamSize(), first.getId(), firstQueueToken);
-            removeRoomFromRedisQueue(second.getTeamSize(), second.getId(), secondQueueToken);
             return new MatchSuccessResult(
                     matchResult.getId(),
                     null,
@@ -675,8 +666,6 @@ public class GMatchingService {
         first.closeAfterFinalRoomCreated();
         second.closeAfterFinalRoomCreated();
 
-        removeRoomFromRedisQueue(first.getTeamSize(), first.getId(), firstQueueToken);
-        removeRoomFromRedisQueue(second.getTeamSize(), second.getId(), secondQueueToken);
         analyticsService.trackServerEvent(
                 AnalyticsEventType.GROUP_MATCH_COMPLETED,
                 first.getLeaderId(),
@@ -1062,8 +1051,6 @@ public class GMatchingService {
         first.closeAfterFinalRoomCreated();
         second.closeAfterFinalRoomCreated();
 
-        removeRoomFromRedisQueue(first.getTeamSize(), first.getId(), first.getQueueToken());
-        removeRoomFromRedisQueue(second.getTeamSize(), second.getId(), second.getQueueToken());
         analyticsService.trackServerEvent(
                 AnalyticsEventType.GROUP_MATCH_COMPLETED,
                 first.getLeaderId(),
@@ -1427,26 +1414,13 @@ public class GMatchingService {
         List<GTemporaryTeamRoom> waitingRooms = temporaryTeamRoomRepository.findAllQueueWaitingRooms(teamSize);
         boolean metadataRecovered = recoverMissingQueueMetadata(waitingRooms);
 
-        List<Long> expectedRoomIds = waitingRooms.stream()
-                .map(GTemporaryTeamRoom::getId)
-                .collect(Collectors.toList());
-        List<Long> currentRoomIds = readQueueRoomIds(teamSize, FULL_QUEUE_SCAN);
-        List<Long> distinctCurrentRoomIds = distinctQueueRoomIds(currentRoomIds);
-
-        boolean rebuildRequired = shouldRebuildQueue(expectedRoomIds, distinctCurrentRoomIds);
-        if (rebuildRequired) {
-            rebuildRedisQueue(teamSize, waitingRooms);
-        } else {
-            syncQueueTokenMappings(waitingRooms);
-        }
-
         return new QueueReconcileResult(
                 teamSize,
-                rebuildRequired,
+                false,
                 metadataRecovered,
                 true,
-                expectedRoomIds.size(),
-                distinctCurrentRoomIds.size()
+                waitingRooms.size(),
+                waitingRooms.size()
         );
     }
 
@@ -1465,59 +1439,6 @@ public class GMatchingService {
         }
 
         return metadataRecovered;
-    }
-
-    private boolean shouldRebuildQueue(List<Long> expectedRoomIds, List<Long> currentRoomIds) {
-        if (expectedRoomIds.isEmpty()) {
-            return false;
-        }
-
-        Set<Long> expectedRoomIdSet = new LinkedHashSet<>(expectedRoomIds);
-        List<Long> currentExpectedOrder = currentRoomIds.stream()
-                .filter(expectedRoomIdSet::contains)
-                .collect(Collectors.toList());
-
-        if (currentExpectedOrder.size() != expectedRoomIds.size()) {
-            return true;
-        }
-
-        return !currentExpectedOrder.equals(expectedRoomIds);
-    }
-
-    private void rebuildRedisQueue(GTeamSize teamSize, List<GTemporaryTeamRoom> waitingRooms) {
-        redisTemplate.delete(queueKey(teamSize));
-
-        List<Object> queueRoomIds = waitingRooms.stream()
-                .map(GTemporaryTeamRoom::getId)
-                .map(String::valueOf)
-                .collect(Collectors.toList());
-
-        if (!queueRoomIds.isEmpty()) {
-            redisTemplate.opsForList().rightPushAll(queueKey(teamSize), queueRoomIds);
-        }
-
-        syncQueueTokenMappings(waitingRooms);
-    }
-
-    private void syncQueueTokenMappings(List<GTemporaryTeamRoom> waitingRooms) {
-        for (GTemporaryTeamRoom waitingRoom : waitingRooms) {
-            String queueToken = waitingRoom.getQueueToken();
-            if (queueToken == null || queueToken.isBlank()) {
-                continue;
-            }
-            redisTemplate.opsForValue().set(
-                    queueTokenKey(queueToken),
-                    String.valueOf(waitingRoom.getId()),
-                    QUEUE_TOKEN_TTL
-            );
-        }
-    }
-
-    private List<Long> distinctQueueRoomIds(List<Long> roomIds) {
-        if (roomIds.isEmpty()) {
-            return List.of();
-        }
-        return new ArrayList<>(new LinkedHashSet<>(roomIds));
     }
 
     /**
@@ -1550,56 +1471,64 @@ public class GMatchingService {
         }
     }
 
-    private String queueKey(GTeamSize teamSize) {
-        return "matching:queue:" + teamSize.name();
+    /**
+     * 큐 락을 잡는 요청의 준비 단계. 트랜잭션 밖에서 실행한다.
+     * 팀 인원은 바뀌지 않는 값이라 잠그지 않고 읽고, 그 인원의 락 행이 있는지 확인한다.
+     * (트랜잭션 안에서 잠그지 않은 읽기를 먼저 하면 MySQL REPEATABLE READ 스냅샷이 락을 잡기 전 시점에 고정되므로,
+     *  큐 락을 잡은 뒤의 첫 읽기가 스냅샷 시점이 되도록 이 읽기를 트랜잭션 밖에 둔다.)
+     */
+    private GTeamSize prepareQueueLock(Long teamRoomId) {
+        GTeamSize teamSize = temporaryTeamRoomRepository.findTeamSizeById(teamRoomId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.TEAM_ROOM_NOT_FOUND));
+        ensureQueueLockRow(teamSize);
+        return teamSize;
     }
 
-    private String queueTokenKey(String queueToken) {
-        return "matching:queue:token:" + queueToken;
-    }
-
-    private String processLockKey(GTeamSize teamSize) {
-        return "matching:queue:process-lock:" + teamSize.name();
-    }
-
-    private void enqueueRoom(GTeamSize teamSize, Long teamRoomId, String queueToken) {
-        removeRoomFromRedisQueue(teamSize, teamRoomId, null);
-        redisTemplate.opsForList().rightPush(queueKey(teamSize), String.valueOf(teamRoomId));
-        redisTemplate.opsForValue().set(queueTokenKey(queueToken), String.valueOf(teamRoomId), QUEUE_TOKEN_TTL);
-    }
-
-    private void removeRoomFromRedisQueue(GTeamSize teamSize, Long teamRoomId, String queueToken) {
-        redisTemplate.opsForList().remove(queueKey(teamSize), 0, String.valueOf(teamRoomId));
-        if (queueToken != null && !queueToken.isBlank()) {
-            redisTemplate.delete(queueTokenKey(queueToken));
+    private void ensureQueueLockRow(GTeamSize teamSize) {
+        if (knownQueueLockRows.contains(teamSize)) {
+            return;
         }
+        TransactionTemplate creation = new TransactionTemplate(transactionManager);
+        creation.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            creation.executeWithoutResult(status -> {
+                if (!queueLockRepository.existsById(teamSize.name())) {
+                    queueLockRepository.saveAndFlush(GMatchingQueueLock.of(teamSize));
+                }
+            });
+        } catch (DataAccessException e) {
+            // 다른 요청이나 다른 서버가 같은 락 행을 먼저 만들었다. 아래 잠금에서 행이 없으면 그때 실패한다.
+            log.info("매칭 큐 락 행을 동시에 만들려 했습니다. teamSize={}", teamSize);
+        }
+        knownQueueLockRows.add(teamSize);
     }
 
-    @SuppressWarnings("unchecked")
-    private List<Long> readQueueRoomIds(GTeamSize teamSize, int limit) {
-        List<Object> values;
-        if (limit > 0) {
-            values = (List<Object>) (List<?>) redisTemplate.opsForList().range(queueKey(teamSize), 0, limit - 1);
-        } else {
-            values = (List<Object>) (List<?>) redisTemplate.opsForList().range(queueKey(teamSize), 0, -1);
-        }
+    /**
+     * 대기열을 바꾸는 트랜잭션. 안에서 가장 먼저 큐 락을 잡아야 한다.
+     * 락은 커밋이나 롤백 때 풀린다(예전 Redis 락처럼 커밋 전에 풀리지 않는다).
+     */
+    private <T> T inQueueTransaction(Supplier<T> action) {
+        return new TransactionTemplate(transactionManager).execute(status -> action.get());
+    }
 
-        if (values == null || values.isEmpty()) {
-            return List.of();
-        }
+    /** 요청 경로: 다른 요청이 쥐고 있으면 커밋될 때까지 기다린다. 1초 재시도 후 500으로 실패하던 경로를 대신한다. */
+    private void lockQueue(GTeamSize teamSize) {
+        queueLockRepository.findForUpdate(teamSize.name())
+                .orElseThrow(() -> new BusinessException(ErrorCode.QUEUE_LOCK_FAILED));
+    }
 
-        List<Long> result = new ArrayList<>();
-        for (Object value : values) {
-            if (value == null) {
-                continue;
-            }
-            try {
-                result.add(Long.valueOf(String.valueOf(value)));
-            } catch (NumberFormatException e) {
-                log.warn("큐에서 해석할 수 없는 값이 발견되었습니다. value={}", value);
-            }
+    /** 워커 경로: 다른 요청이 쥐고 있으면 기다리지 않는다. 그 요청이 커밋 전에 대기열을 처리한다. */
+    private boolean tryLockQueue(GTeamSize teamSize) {
+        return queueLockRepository.findForUpdateSkipLocked(teamSize.name()).isPresent();
+    }
+
+    private GTemporaryTeamRoom lockTeamRoomOfQueue(Long teamRoomId, GTeamSize lockedTeamSize) {
+        GTemporaryTeamRoom teamRoom = temporaryTeamRoomRepository.findByIdForUpdate(teamRoomId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.TEAM_ROOM_NOT_FOUND));
+        if (teamRoom.getTeamSize() != lockedTeamSize) {
+            throw new BusinessException(ErrorCode.TEAM_ROOM_STATE_INVALID);
         }
-        return result;
+        return teamRoom;
     }
 
     private int findQueuePosition(List<Long> queueRoomIds, Long teamRoomId) {
@@ -1609,68 +1538,6 @@ public class GMatchingService {
             }
         }
         return -1;
-    }
-
-    private <T> Optional<T> withQueueLock(GTeamSize teamSize, Supplier<T> action) {
-        if (teamSize == null) {
-            throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
-        }
-        String processLockKey = processLockKey(teamSize);
-        String lockValue = UUID.randomUUID().toString();
-
-        if (!tryAcquireProcessLock(processLockKey, lockValue)) {
-            return Optional.empty();
-        }
-
-        try {
-            return Optional.ofNullable(action.get());
-        } finally {
-            safelyReleaseProcessLock(processLockKey, lockValue);
-        }
-    }
-
-    private <T> T withQueueLockOrThrow(GTeamSize teamSize, Supplier<T> action) {
-        if (teamSize == null) {
-            throw new BusinessException(ErrorCode.TEAM_SIZE_REQUIRED);
-        }
-        String processLockKey = processLockKey(teamSize);
-        String lockValue = UUID.randomUUID().toString();
-
-        if (!tryAcquireProcessLockWithRetry(processLockKey, lockValue)) {
-            throw new BusinessException(ErrorCode.QUEUE_LOCK_FAILED);
-        }
-
-        try {
-            return action.get();
-        } finally {
-            safelyReleaseProcessLock(processLockKey, lockValue);
-        }
-    }
-
-    private boolean tryAcquireProcessLockWithRetry(String lockKey, String lockValue) {
-        for (int attempt = 0; attempt < PROCESS_LOCK_RETRY_COUNT; attempt++) {
-            if (tryAcquireProcessLock(lockKey, lockValue)) {
-                return true;
-            }
-
-            try {
-                Thread.sleep(PROCESS_LOCK_RETRY_DELAY_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-        return false;
-    }
-
-    private boolean tryAcquireProcessLock(String lockKey, String lockValue) {
-        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, MATCH_PROCESS_LOCK_TTL);
-        return Boolean.TRUE.equals(acquired);
-    }
-
-    private void safelyReleaseProcessLock(String lockKey, String lockValue) {
-        // 소유권 비교와 삭제를 원자화해 TTL 만료 후 재획득한 다른 worker의 lock을 보호한다.
-        redisTemplate.execute(RELEASE_PROCESS_LOCK_SCRIPT, List.of(lockKey), lockValue);
     }
 
     public record QueueSnapshot(
