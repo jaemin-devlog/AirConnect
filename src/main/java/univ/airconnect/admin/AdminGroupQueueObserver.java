@@ -1,21 +1,26 @@
 package univ.airconnect.admin;
 
 import lombok.RequiredArgsConstructor;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Component;
 import univ.airconnect.groupmatching.domain.GTeamSize;
+import univ.airconnect.groupmatching.repository.GTemporaryTeamRoomRepository;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
+/**
+ * 관리자 화면의 대기열 관찰.
+ * 매칭 대기열은 MySQL의 QUEUE_WAITING 행 하나뿐이라(별도 Redis 대기열 없음), 대기 순서(queuedAt, id)를 그대로 읽는다.
+ * 읽기만 하고 대기열을 고치지 않는다.
+ */
 @Component
 @RequiredArgsConstructor
 public class AdminGroupQueueObserver {
     static final int SAMPLE_LIMIT = 1000;
-    private final RedisTemplate<String, Object> redisTemplate;
+    private final GTemporaryTeamRoomRepository temporaryTeamRoomRepository;
 
     public AdminGroupMatchingDtos.Queue observe(GTeamSize size, Long teamId) {
         return observeMany(size, List.of(teamId)).get(teamId);
@@ -23,36 +28,26 @@ public class AdminGroupQueueObserver {
 
     public Map<Long, AdminGroupMatchingDtos.Queue> observeMany(GTeamSize size, Collection<Long> teamIds) {
         if (teamIds.isEmpty()) return Map.of();
-        // Independent observations, not a DB/Redis atomic snapshot. Never invoke queue recovery.
         try {
-            String key = "matching:queue:" + size.name();
-            Long length = redisTemplate.opsForList().size(key);
-            List<Object> values = redisTemplate.opsForList().range(key, 0, SAMPLE_LIMIT);
-            if (length == null || values == null) return unavailable(teamIds);
-            boolean truncated = values.size() > SAMPLE_LIMIT || length > SAMPLE_LIMIT;
-            int count = Math.min(values.size(), SAMPLE_LIMIT);
-            Map<Long, Integer> occurrences = new HashMap<>();
+            List<Long> waitingIds = temporaryTeamRoomRepository.findQueueWaitingRoomIds(size);
+            long length = waitingIds.size();
+            boolean truncated = length > SAMPLE_LIMIT;
+            int count = (int) Math.min(length, SAMPLE_LIMIT);
             Map<Long, Integer> positions = new HashMap<>();
-            int invalid = 0;
             for (int i = 0; i < count; i++) {
-                try {
-                    long id = Long.parseLong(String.valueOf(values.get(i)));
-                    if (id <= 0) { invalid++; continue; }
-                    occurrences.merge(id, 1, Integer::sum);
-                    positions.putIfAbsent(id, i + 1);
-                } catch (NumberFormatException ignored) { invalid++; }
+                positions.putIfAbsent(waitingIds.get(i), i + 1);
             }
             Map<Long, AdminGroupMatchingDtos.Queue> result = new HashMap<>();
             Instant observedAt = Instant.now();
             for (Long id : teamIds) {
-                int hits = occurrences.getOrDefault(id, 0);
-                String presence = hits > 0 ? "FOUND" : truncated ? "OUTSIDE_SAMPLE" : "NOT_OBSERVED";
+                Integer position = positions.get(id);
+                String presence = position != null ? "FOUND" : truncated ? "OUTSIDE_SAMPLE" : "NOT_OBSERVED";
                 result.put(id, new AdminGroupMatchingDtos.Queue(presence, length, count, truncated,
-                        positions.get(id), hits, invalid, observedAt));
+                        position, position != null ? 1 : 0, 0, observedAt));
             }
             return result;
         } catch (RuntimeException ignored) {
-            // Do not expose Redis addresses, raw values, or credentials via error text/logging.
+            // DB 오류 내용(주소, 값)을 화면에 노출하지 않는다.
             return unavailable(teamIds);
         }
     }

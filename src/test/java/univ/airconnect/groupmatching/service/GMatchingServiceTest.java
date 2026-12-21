@@ -8,9 +8,6 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.data.redis.core.ListOperations;
-import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import univ.airconnect.analytics.service.AnalyticsService;
@@ -23,6 +20,8 @@ import univ.airconnect.groupmatching.domain.GTeamSize;
 import univ.airconnect.groupmatching.domain.GTemporaryTeamRoomStatus;
 import univ.airconnect.groupmatching.domain.entity.GTemporaryTeamMember;
 import univ.airconnect.groupmatching.domain.entity.GTemporaryTeamRoom;
+import univ.airconnect.groupmatching.domain.entity.GMatchingQueueLock;
+import univ.airconnect.groupmatching.repository.GMatchingQueueLockRepository;
 import univ.airconnect.groupmatching.repository.GFinalGroupChatRoomRepository;
 import univ.airconnect.groupmatching.repository.GMatchResultRepository;
 import univ.airconnect.groupmatching.repository.GTemporaryTeamMemberRepository;
@@ -66,9 +65,7 @@ class GMatchingServiceTest {
     @Mock ChatService chat;
     @Mock GMatchingEventPublisher events;
     @Mock NotificationService notifications;
-    @Mock RedisTemplate<String, Object> redis;
-    @Mock ListOperations<String, Object> lists;
-    @Mock ValueOperations<String, Object> values;
+    @Mock GMatchingQueueLockRepository queueLocks;
     @Mock AnalyticsService analytics;
     @Mock TicketLedgerRepository ticketLedger;
     @Mock PlatformTransactionManager transactions;
@@ -80,9 +77,12 @@ class GMatchingServiceTest {
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "imageUrlBase", "http://localhost/profile-images");
-        lenient().when(redis.opsForList()).thenReturn(lists);
-        lenient().when(redis.opsForValue()).thenReturn(values);
-        lenient().when(values.setIfAbsent(any(), any(), any())).thenReturn(true);
+        lenient().when(queueLocks.findForUpdate(any())).thenAnswer(call ->
+                Optional.of(GMatchingQueueLock.of(GTeamSize.valueOf(call.getArgument(0)))));
+        lenient().when(queueLocks.findForUpdateSkipLocked(any())).thenAnswer(call ->
+                Optional.of(GMatchingQueueLock.of(GTeamSize.valueOf(call.getArgument(0)))));
+        lenient().when(queueLocks.existsById(any())).thenReturn(true);
+        lenient().when(rooms.findTeamSizeById(anyLong())).thenReturn(Optional.of(GTeamSize.TWO));
         lenient().when(rooms.findActiveRoomsByUserIdForUpdate(anyLong(), any())).thenReturn(List.of());
         lenient().when(rooms.existsByInviteCode(any())).thenReturn(false);
         lenient().when(rooms.save(any())).thenAnswer(invocation -> {
@@ -215,7 +215,7 @@ class GMatchingServiceTest {
         when(profiles.findByUserId(2L)).thenReturn(Optional.of(profile(friend, Gender.MALE)));
         when(users.findById(1L)).thenReturn(Optional.of(leader));
         when(users.findById(2L)).thenReturn(Optional.of(friend));
-        when(lists.range(any(), anyLong(), anyLong())).thenReturn(List.of());
+        when(rooms.findQueueWaitingRoomIds(GTeamSize.TWO)).thenReturn(List.of(100L));
         when(rooms.findAllQueueWaitingRooms(GTeamSize.TWO)).thenReturn(List.of(room));
 
         GMatchingService.QueueSnapshot snapshot = service.startMatching(100L, 1L);
@@ -233,6 +233,39 @@ class GMatchingServiceTest {
                         && command.payloadJson().contains("\"position\":1")
                         && command.payloadJson().contains("\"totalWaitingTeams\":1")
                         && command.dedupeKey().startsWith("group-matching:queue-started:100:")));
+    }
+
+    @Test
+    void startMatching_recordsAnalyticsAfterCommit_andItsFailureDoesNotFailTheCommittedStart() {
+        GTemporaryTeamRoom room = room(100L, 1L, GTeamGender.M, GTeamSize.TWO);
+        room.addMember();
+        List<GTemporaryTeamMember> active = List.of(
+                GTemporaryTeamMember.create(100L, 1L, true),
+                GTemporaryTeamMember.create(100L, 2L, false));
+        User leader = user(1L, "방장", 10);
+        User friend = user(2L, "친구", 10);
+
+        when(rooms.findByIdForUpdate(100L)).thenReturn(Optional.of(room));
+        when(members.existsByTeamRoomIdAndUserIdAndLeftAtIsNull(100L, 1L)).thenReturn(true);
+        when(members.findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(100L)).thenReturn(active);
+        when(profiles.findByUserId(1L)).thenReturn(Optional.of(profile(leader, Gender.MALE)));
+        when(profiles.findByUserId(2L)).thenReturn(Optional.of(profile(friend, Gender.MALE)));
+        when(users.findById(1L)).thenReturn(Optional.of(leader));
+        when(users.findById(2L)).thenReturn(Optional.of(friend));
+        when(rooms.findQueueWaitingRoomIds(GTeamSize.TWO)).thenReturn(List.of(100L));
+        when(rooms.findAllQueueWaitingRooms(GTeamSize.TWO)).thenReturn(List.of(room));
+        // 분석 트랜잭션을 열 연결이 없을 때와 같은 실패
+        org.mockito.Mockito.doThrow(new org.springframework.transaction.CannotCreateTransactionException("pool"))
+                .when(analytics).trackServerEvent(any(), any(), any());
+
+        GMatchingService.QueueSnapshot snapshot = service.startMatching(100L, 1L);
+
+        assertThat(snapshot.status()).isEqualTo(GTemporaryTeamRoomStatus.QUEUE_WAITING.name());
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(transactions, analytics);
+        order.verify(transactions).commit(any());
+        order.verify(analytics).trackServerEvent(
+                org.mockito.ArgumentMatchers.eq(univ.airconnect.analytics.domain.AnalyticsEventType.GROUP_QUEUE_STARTED),
+                org.mockito.ArgumentMatchers.eq(1L), any());
     }
 
     @Test
@@ -284,7 +317,10 @@ class GMatchingServiceTest {
         assertThat(friend.isActiveMember()).isFalse();
         assertThat(leaderMember.isActiveMember()).isFalse();
         assertThat(room.getStatus()).isEqualTo(GTemporaryTeamRoomStatus.CANCELLED);
-        verify(values, never()).setIfAbsent(any(), any(), any());
+        // 해산은 대기 여부와 상관없이 같은 순서(큐 락 → 팀 행)로 잠그지만, 대기 중이 아니었으므로 대기열은 건드리지 않는다.
+        verify(queueLocks).findForUpdate("TWO");
+        verify(rooms, never()).findQueueWaitingRoomIds(any());
+        verify(rooms, never()).findAllQueueWaitingRooms(any());
         when(rooms.findActiveRoomsByUserId(anyLong(), any())).thenReturn(List.of());
         assertThat(service.findMyActiveTeamRoom(1L)).isEmpty();
         assertThat(service.findMyActiveTeamRoom(2L)).isEmpty();
@@ -377,7 +413,7 @@ class GMatchingServiceTest {
     void blockedTeamsRemainQueuedWithoutSharedRoomOrTicketCharge() {
         GTemporaryTeamRoom first = queueRoom(100L, 1L, GTeamGender.M, GTeamSize.TWO);
         GTemporaryTeamRoom second = queueRoom(200L, 3L, GTeamGender.F, GTeamSize.TWO);
-        when(lists.range(any(), anyLong(), anyLong())).thenReturn(List.of(100L, 200L));
+        when(rooms.findQueueWaitingRoomIds(GTeamSize.TWO)).thenReturn(List.of(100L, 200L));
         when(rooms.findByIdForUpdate(100L)).thenReturn(Optional.of(first));
         when(rooms.findByIdForUpdate(200L)).thenReturn(Optional.of(second));
         when(members.findByTeamRoomIdAndLeftAtIsNullOrderByJoinedAtAsc(100L)).thenReturn(List.of(
