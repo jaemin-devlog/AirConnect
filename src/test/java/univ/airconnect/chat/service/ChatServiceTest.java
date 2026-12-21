@@ -11,7 +11,6 @@ import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.listener.Topic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.messaging.simp.SimpMessageSendingOperations;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -55,6 +54,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.atLeastOnce;
 
@@ -143,12 +143,11 @@ class ChatServiceTest {
     }
 
     @Test
-    void removeSessionInfo_unregistersTopicWhenNoSessionRemains() {
+    void removeSessionInfo_cleansRoomSessionsWithoutTouchingRedisSubscription() {
         ChatService service = createService();
         String sessionId = "s-1";
         String roomId = "123";
 
-        service.enterChatRoom(roomId);
         service.mapSessionToRoom(sessionId, roomId);
 
         when(valueOperations.get("chat:session-room:" + sessionId)).thenReturn(roomId);
@@ -157,10 +156,9 @@ class ChatServiceTest {
         service.removeSessionInfo(sessionId);
 
         verify(setOperations).remove("chat:room-sessions:" + roomId, sessionId);
-        verify(redisMessageListenerContainer).removeMessageListener(
-                org.mockito.ArgumentMatchers.eq(redisSubscriber),
-                org.mockito.ArgumentMatchers.any(Topic.class)
-        );
+        verify(redisTemplate).delete("chat:room-sessions:" + roomId);
+        // 방 채널은 기동 시 패턴으로 한 번만 구독하므로 세션이 빠져도 구독을 건드리지 않는다.
+        verifyNoInteractions(redisMessageListenerContainer);
     }
 
     @Test
@@ -175,13 +173,11 @@ class ChatServiceTest {
     }
 
     @Test
-    void unregisterSessionRoomSubscription_unregistersTopicWhenNoSubscriptionRemains() {
+    void unregisterSessionRoomSubscription_cleansSessionWithoutTouchingRedisSubscription() {
         ChatService service = createService();
         String sessionId = "s-2";
         String subscriptionId = "sub-2";
         String roomId = "456";
-
-        service.enterChatRoom(roomId);
 
         when(hashOperations.get("chat:session-subscriptions:" + sessionId, subscriptionId)).thenReturn(roomId);
         when(hashOperations.values("chat:session-subscriptions:" + sessionId)).thenReturn(List.of());
@@ -193,10 +189,7 @@ class ChatServiceTest {
         verify(hashOperations).delete("chat:session-subscriptions:" + sessionId, subscriptionId);
         verify(setOperations).remove("chat:room-sessions:" + roomId, sessionId);
         verify(redisTemplate).delete("chat:session-subscriptions:" + sessionId);
-        verify(redisMessageListenerContainer).removeMessageListener(
-                org.mockito.ArgumentMatchers.eq(redisSubscriber),
-                org.mockito.ArgumentMatchers.any(Topic.class)
-        );
+        verifyNoInteractions(redisMessageListenerContainer);
     }
 
     @Test
@@ -962,12 +955,11 @@ class ChatServiceTest {
                 chatMessageRepository,
                 chatRoomMemberRepository,
                 userRepository,
-                redisMessageListenerContainer,
-                redisSubscriber,
                 redisTemplate,
                 messagingTemplate,
                 objectMapper,
-                ChatDeliveryTestSupport.immediate(notificationService, redisTemplate, messagingTemplate, objectMapper),
+                ChatDeliveryTestSupport.immediate(notificationService, redisTemplate, messagingTemplate, objectMapper,
+                        chatMessageRepository),
                 userBlockPolicyService,
                 stompSessionRegistry,
                 chatMessageThrottleService

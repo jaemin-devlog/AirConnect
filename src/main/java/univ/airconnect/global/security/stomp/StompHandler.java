@@ -193,7 +193,6 @@ public class StompHandler implements ChannelInterceptor {
 
         // 구독 자체 권한은 이미 검증되었으므로, 부가 동기화 실패는 구독까지 차단하지 않는다.
         try {
-            chatService.enterChatRoom(roomId.toString());
             chatService.registerSessionRoomSubscription(
                     accessor.getSessionId(),
                     accessor.getSubscriptionId(),

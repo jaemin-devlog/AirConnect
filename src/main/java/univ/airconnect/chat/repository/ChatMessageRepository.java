@@ -37,7 +37,11 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
     @Query("SELECT m FROM ChatMessage m WHERE m.id = :messageId")
     Optional<ChatMessage> findByIdForUpdate(@Param("messageId") Long messageId);
 
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    /**
+     * 잠그지 않고 읽는다. 전송은 이 조회 전에 보낸 사람(users) 행을 FOR UPDATE로 잡으므로 같은 사람의 재시도는 이미 직렬화돼 있고,
+     * 키에 sender_id가 들어 있어 다른 사람과는 겹치지 않는다. 예전의 FOR UPDATE는 없는 키를 찾을 때 유니크 인덱스에 gap lock을 걸어,
+     * 다른 방의 동시 INSERT와 교착(MySQL 1213)을 만들었다. 유니크 제약은 마지막 방어선으로 그대로 둔다.
+     */
     @Query("SELECT m FROM ChatMessage m " +
             "WHERE m.roomId = :roomId AND m.senderId = :senderId " +
             "AND m.clientMessageId = :clientMessageId")
@@ -69,6 +73,20 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
             "AND (crm.lastReadMessageId IS NULL OR m.id > crm.lastReadMessageId) " +
             "GROUP BY m.roomId")
     List<Object[]> countUnreadByUserId(@Param("userId") Long userId);
+
+    /** countUnreadByUserId와 같은 조건을 한 방의 멤버 전원에 대해 한 번에 센다. 결과: [userId, unreadCount] */
+    @Query("SELECT crm.user.id, COUNT(m.id) " +
+            "FROM ChatRoomMember crm, ChatMessage m " +
+            "WHERE crm.chatRoom.id = :roomId " +
+            "AND m.roomId = :roomId " +
+            "AND crm.hiddenAt IS NULL " +
+            "AND m.senderId <> crm.user.id " +
+            "AND m.deleted = false " +
+            "AND m.type IN ('TEXT', 'IMAGE') " +
+            "AND m.createdAt >= crm.joinedAt " +
+            "AND (crm.lastReadMessageId IS NULL OR m.id > crm.lastReadMessageId) " +
+            "GROUP BY crm.user.id")
+    List<Object[]> countUnreadByRoomIdGroupByUser(@Param("roomId") Long roomId);
 
     Optional<ChatMessage> findTopByRoomIdOrderByIdDesc(Long roomId);
 

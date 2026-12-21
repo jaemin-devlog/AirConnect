@@ -12,8 +12,6 @@ import org.springframework.messaging.simp.SimpMessageSendingOperations;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.listener.ChannelTopic;
-import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import univ.airconnect.auth.exception.AuthErrorCode;
 import univ.airconnect.auth.exception.AuthException;
 import univ.airconnect.chat.domain.ChatRoomType;
@@ -48,7 +46,6 @@ import univ.airconnect.user.repository.UserRepository;
 
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -61,8 +58,6 @@ public class ChatService {
     private final ChatMessageRepository chatMessageRepository;
     private final ChatRoomMemberRepository chatRoomMemberRepository;
     private final UserRepository userRepository;
-    private final RedisMessageListenerContainer redisMessageListener;
-    private final RedisSubscriber redisSubscriber;
     private final RedisTemplate<String, Object> redisTemplate;
     private final SimpMessageSendingOperations messagingTemplate;
     private final ObjectMapper objectMapper;
@@ -70,8 +65,6 @@ public class ChatService {
     private final UserBlockPolicyService userBlockPolicyService;
     private final StompSessionRegistry stompSessionRegistry;
     private final ChatMessageThrottleService chatMessageThrottleService;
-
-    private final Map<String, ChannelTopic> topics = new ConcurrentHashMap<>();
 
     @Value("${app.upload.profile-image-url-base:http://localhost:8080/api/v1/users/profile-images}")
     private String imageUrlBase;
@@ -282,18 +275,6 @@ public class ChatService {
     }
 
     /**
-     * Redis topic 구독 등록
-     */
-    public void enterChatRoom(String roomId) {
-        topics.computeIfAbsent(roomId, key -> {
-            ChannelTopic topic = new ChannelTopic(key);
-            redisMessageListener.addMessageListener(redisSubscriber, topic);
-            log.debug("Redis Topic Registered: roomId={}", key);
-            return topic;
-        });
-    }
-
-    /**
      * 세션 저장
      */
     public void saveSessionInfo(String sessionId, Long userId) {
@@ -339,7 +320,7 @@ public class ChatService {
     public void mapSessionToRoom(String sessionId, String roomId) {
         Object previousRoomIdValue = redisTemplate.opsForValue().get(SESSION_ROOM_KEY + sessionId);
         if (previousRoomIdValue != null && !Objects.equals(String.valueOf(previousRoomIdValue), roomId)) {
-            cleanupRoomTopicIfUnused(sessionId, previousRoomIdValue);
+            cleanupRoomSessionSetIfUnused(sessionId, previousRoomIdValue);
         }
 
         redisTemplate.opsForValue().set(SESSION_ROOM_KEY + sessionId, roomId, 24, TimeUnit.HOURS);
@@ -374,7 +355,7 @@ public class ChatService {
                     .anyMatch(previousRoom -> Objects.equals(previousRoom, String.valueOf(previousRoomIdValue)));
 
             if (!stillSubscribedToPreviousRoom) {
-                cleanupRoomTopicIfUnused(sessionId, previousRoomIdValue);
+                cleanupRoomSessionSetIfUnused(sessionId, previousRoomIdValue);
             }
         }
     }
@@ -400,7 +381,7 @@ public class ChatService {
                 .anyMatch(roomId -> Objects.equals(roomId, String.valueOf(roomIdValue)));
 
         if (!stillSubscribedToRoom) {
-            cleanupRoomTopicIfUnused(sessionId, roomIdValue);
+            cleanupRoomSessionSetIfUnused(sessionId, roomIdValue);
         }
 
         Long remainingSubscriptions = hashOperations.size(subscriptionKey);
@@ -442,7 +423,7 @@ public class ChatService {
                     .forEach(roomIdsToCleanup::add);
         }
 
-        roomIdsToCleanup.forEach(roomId -> cleanupRoomTopicIfUnused(sessionId, roomId));
+        roomIdsToCleanup.forEach(roomId -> cleanupRoomSessionSetIfUnused(sessionId, roomId));
     }
 
     /**
@@ -1192,6 +1173,11 @@ public class ChatService {
                 roomId, response.getId(), null, response);
     }
 
+    /**
+     * 전송과 삭제 때 멤버마다 방 목록 갱신 이벤트를 남긴다. 안 읽은 수는 여기서 세지 않는다.
+     * ChatDeliveryDispatcher가 전달 시점에 다시 세서 보내므로(재시도가 늦어져도 그때 값을 보내려고) 여기서 센 값은 쓰이지 않았고,
+     * 방 행을 FOR UPDATE로 잡은 채 멤버 수만큼 집계 쿼리만 더 돌렸다.
+     */
     private void publishRoomListUpdates(ChatRoom room, Collection<Long> userIds) {
         if (room == null || userIds == null || userIds.isEmpty()) {
             return;
@@ -1200,10 +1186,10 @@ public class ChatService {
         userIds.stream()
                 .filter(Objects::nonNull)
                 .distinct()
-                .forEach(userId -> publishRoomListUpdate(room, userId, resolveRoomListUnreadCount(userId, room.getId())));
+                .forEach(userId -> publishRoomListUpdate(room, userId, null));
     }
 
-    private void publishRoomListUpdate(ChatRoom room, Long userId, int unreadCount) {
+    private void publishRoomListUpdate(ChatRoom room, Long userId, Integer unreadCount) {
         if (room == null || userId == null) {
             return;
         }
@@ -1248,7 +1234,7 @@ public class ChatService {
                 .orElse(0);
     }
 
-    private void cleanupRoomTopicIfUnused(String sessionId, Object roomIdValue) {
+    private void cleanupRoomSessionSetIfUnused(String sessionId, Object roomIdValue) {
         if (roomIdValue == null) {
             return;
         }
@@ -1260,7 +1246,6 @@ public class ChatService {
         Long sessionCount = redisTemplate.opsForSet().size(roomSessionSetKey);
         if (sessionCount != null && sessionCount == 0L) {
             redisTemplate.delete(roomSessionSetKey);
-            removeTopic(roomId);
         }
     }
 
@@ -1351,15 +1336,6 @@ public class ChatService {
                     "chat-message:" + chatMessage.getId() + ":received"
             ));
         }
-    }
-
-    private void removeTopic(String roomId) {
-        ChannelTopic topic = topics.remove(roomId);
-        if (topic == null) {
-            return;
-        }
-        redisMessageListener.removeMessageListener(redisSubscriber, topic);
-        log.debug("Redis Topic Unregistered: roomId={}", roomId);
     }
 
     /**

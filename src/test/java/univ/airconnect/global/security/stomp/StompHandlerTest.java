@@ -63,7 +63,6 @@ class StompHandlerTest {
         handler.preSend(frame(StompCommand.SUBSCRIBE, sessionId, "sub-1",
                 "/sub/chat/room/77", userId), messageChannel);
 
-        verify(chatService).enterChatRoom("77");
         verify(chatService).registerSessionRoomSubscription(sessionId, "sub-1", "77");
         verify(chatService, never()).syncReadStateOnRoomViewed(roomId, userId);
     }
