@@ -1173,6 +1173,11 @@ public class ChatService {
                 roomId, response.getId(), null, response);
     }
 
+    /**
+     * 전송과 삭제 때 멤버마다 방 목록 갱신 이벤트를 남긴다. 안 읽은 수는 여기서 세지 않는다.
+     * ChatDeliveryDispatcher가 전달 시점에 다시 세서 보내므로(재시도가 늦어져도 그때 값을 보내려고) 여기서 센 값은 쓰이지 않았고,
+     * 방 행을 FOR UPDATE로 잡은 채 멤버 수만큼 집계 쿼리만 더 돌렸다.
+     */
     private void publishRoomListUpdates(ChatRoom room, Collection<Long> userIds) {
         if (room == null || userIds == null || userIds.isEmpty()) {
             return;
@@ -1181,10 +1186,10 @@ public class ChatService {
         userIds.stream()
                 .filter(Objects::nonNull)
                 .distinct()
-                .forEach(userId -> publishRoomListUpdate(room, userId, resolveRoomListUnreadCount(userId, room.getId())));
+                .forEach(userId -> publishRoomListUpdate(room, userId, null));
     }
 
-    private void publishRoomListUpdate(ChatRoom room, Long userId, int unreadCount) {
+    private void publishRoomListUpdate(ChatRoom room, Long userId, Integer unreadCount) {
         if (room == null || userId == null) {
             return;
         }

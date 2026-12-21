@@ -958,7 +958,8 @@ class ChatServiceTest {
                 redisTemplate,
                 messagingTemplate,
                 objectMapper,
-                ChatDeliveryTestSupport.immediate(notificationService, redisTemplate, messagingTemplate, objectMapper),
+                ChatDeliveryTestSupport.immediate(notificationService, redisTemplate, messagingTemplate, objectMapper,
+                        chatMessageRepository),
                 userBlockPolicyService,
                 stompSessionRegistry,
                 chatMessageThrottleService
